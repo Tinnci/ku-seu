@@ -409,11 +409,22 @@ def compile_vocoder(onnx_path: Path, out_dir: Path, frames: int, hop_size: int =
     mil_path = out_dir / "model.mil"
     mil_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    # Extract exact m_source.l_linear weight & bias for C++ Accelerate/vDSP NSF source
+    src_w = None
+    src_b = 0.0
+    for k, arr in inits.items():
+        if "m_source.l_linear.bias" in k:
+            src_b = float(arr.reshape(-1)[0])
+        elif k.endswith("MatMul_655") or "m_source.l_linear.weight" in k:
+            src_w = [float(x) for x in arr.reshape(-1)]
+
     manifest = {
         "source_onnx": str(onnx_path),
         "frames": frames,
         "samples": samples,
         "op_count": op_counter,
+        "nsf_linear_weight": src_w or [],
+        "nsf_linear_bias": src_b,
         "weights": [{"mil_path": wpath, "file": "weights/weight.bin"}],
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
