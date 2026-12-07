@@ -1,19 +1,45 @@
 #include "kuseu_processor.hpp"
 
 #include "kuseu/ane/ane_runtime.hpp"
+#include "kuseu/diffsinger/ane_vocoder.hpp"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 
 namespace kuseu::vst3 {
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+namespace {
+
+std::vector<float> load_f32_file(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in) return {};
+    const auto sz = in.tellg();
+    if (sz <= 0) return {};
+    std::vector<float> buf(static_cast<size_t>(sz) / sizeof(float));
+    in.seekg(0, std::ios::beg);
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(float)));
+    return buf;
+}
+
+} // namespace
+
 KuSeuProcessor::KuSeuProcessor() {
     setControllerClass(FUID(kControllerUid[0], kControllerUid[1], kControllerUid[2], kControllerUid[3]));
+}
+
+KuSeuProcessor::~KuSeuProcessor() {
+    if (ane_worker_.joinable()) {
+        ane_worker_.join();
+    }
 }
 
 tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
@@ -23,12 +49,46 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
     addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
     addEventInput(STR16("MIDI In"), 16);
 
-    // Warm-init private ANE runtime in-process (non-blocking)
-    ane::AneRuntime::instance().init();
+    // Launch non-blocking background ANE worker to synthesize cached phrase in-process
+    ane_worker_ = std::thread([this]() {
+        namespace fs = std::filesystem;
+        const char* home = std::getenv("HOME");
+        if (!home) return;
+        const fs::path cache_dir = fs::path(home) / "dev/ku-seu/.cache";
+        const fs::path voc_dir = cache_dir / "chiaki_vocoder_t32";
+        const fs::path mel_path = cache_dir / "our_time_mel.bin";
+        const fs::path f0_path = cache_dir / "our_time_f0.bin";
+        if (!fs::exists(voc_dir / "model.mil") || !fs::exists(mel_path) || !fs::exists(f0_path)) {
+            ane::AneRuntime::instance().init();
+            return;
+        }
+        auto mel = load_f32_file(mel_path);
+        auto f0 = load_f32_file(f0_path);
+        if (mel.empty() || f0.empty() || mel.size() != f0.size() * 128) return;
+
+        diffsinger::AneVocoder voc;
+        if (!voc.load(voc_dir)) return;
+
+        auto pcm = voc.synthesize(mel.data(), f0.data(), static_cast<int>(f0.size()));
+        if (pcm.empty()) return;
+
+        // Place phrase at Bar 3 (Beat 8.0 @ 135 BPM = 3.5556 s = 156800 samples @ 44.1 kHz)
+        auto phrase = std::make_shared<dsp::RenderedPhrase>();
+        phrase->start_sample = static_cast<int64_t>(8.0 * (60.0 / 135.0) * 44100.0);
+        phrase->sample_rate = 44100;
+        phrase->mono_pcm = std::move(pcm);
+
+        timeline_.publish({phrase});
+        ane_ready_.store(true, std::memory_order_release);
+    });
+
     return kResultOk;
 }
 
 tresult PLUGIN_API KuSeuProcessor::terminate() {
+    if (ane_worker_.joinable()) {
+        ane_worker_.join();
+    }
     return AudioEffect::terminate();
 }
 

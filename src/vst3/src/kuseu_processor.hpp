@@ -5,13 +5,14 @@
 #include "public.sdk/source/vst/vstaudioeffect.h"
 
 #include <atomic>
+#include <thread>
 
 namespace kuseu::vst3 {
 
 class KuSeuProcessor : public Steinberg::Vst::AudioEffect {
 public:
     KuSeuProcessor();
-    ~KuSeuProcessor() override = default;
+    ~KuSeuProcessor() override;
 
     static Steinberg::FUnknown* createInstance(void*) {
         return static_cast<Steinberg::Vst::IAudioProcessor*>(new KuSeuProcessor());
@@ -40,6 +41,10 @@ private:
     int active_note_ = -1;
     float active_vel_ = 0.0f;
     double phase_ = 0.0;
+
+    // Background ANE synthesis worker (never blocks DAW audio/UI thread)
+    std::thread ane_worker_;
+    std::atomic<bool> ane_ready_{false};
 };
 
 } // namespace kuseu::vst3

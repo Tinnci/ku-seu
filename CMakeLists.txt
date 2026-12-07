@@ -50,6 +50,7 @@ target_include_directories(kuseu_dsp INTERFACE
 add_library(kuseu_ds STATIC
   src/diffsinger/src/voicebank.cpp
   src/diffsinger/src/ane_vocoder.cpp
+  src/diffsinger/src/ustx.cpp
 )
 target_include_directories(kuseu_ds PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/diffsinger/include
@@ -91,6 +92,14 @@ if(KUSEU_BUILD_TOOLS)
     kuseu_dsp
   )
   target_compile_options(kuseu_synth PRIVATE -O3 -Wall -Wextra)
+
+  add_executable(kuseu_acoustic_bench
+    tools/acoustic_bench/main.cpp
+  )
+  target_link_libraries(kuseu_acoustic_bench PRIVATE
+    kuseu_ane
+  )
+  target_compile_options(kuseu_acoustic_bench PRIVATE -O3 -Wall -Wextra)
 endif()
 
 # ---------------------------------------------------------------------------
