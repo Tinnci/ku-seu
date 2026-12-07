@@ -85,6 +85,35 @@ int main(int argc, char** argv) {
     std::vector<float> cond(static_cast<size_t>(768) * frames, 0.05f);
     std::vector<float> vel(static_cast<size_t>(128) * frames, 0.0f);
 
+    // Optional numerical verification against FP32 reference
+    if (argc > 3) {
+        const fs::path rdir(argv[3]);
+        auto read_f = [](const fs::path& p) {
+            auto b = read_bytes(p);
+            std::vector<float> f(b.size() / sizeof(float));
+            std::memcpy(f.data(), b.data(), f.size() * sizeof(float));
+            return f;
+        };
+        auto xr = read_f(rdir / "x_in.bin");
+        auto cr = read_f(rdir / "cond_in.bin");
+        auto vr = read_f(rdir / "vel_ref.bin");
+        if (xr.size() == x.size() && cr.size() == cond.size() && vr.size() == vel.size()) {
+            kernel->write_input(0, xr.data(), x_bytes);
+            kernel->write_input(1, cr.data(), c_bytes);
+            if (kernel->eval()) {
+                kernel->read_output(0, vel.data(), x_bytes);
+                double dot = 0.0, na = 0.0, nb = 0.0, mse = 0.0, maxd = 0.0;
+                for (size_t i = 0; i < vel.size(); ++i) {
+                    const double a = vel[i], b = vr[i], d = std::fabs(a - b);
+                    dot += a * b; na += a * a; nb += b * b; mse += d * d;
+                    if (d > maxd) maxd = d;
+                }
+                std::printf("Accuracy vs FP32 ref: cosine_sim=%.6f | RMSE=%.6f | max_abs_diff=%.6f\n",
+                            dot / (std::sqrt(na * nb) + 1e-12), std::sqrt(mse / vel.size()), maxd);
+            }
+        }
+    }
+
     kernel->write_input(1, cond.data(), c_bytes);
 
     // Warmup

@@ -1,6 +1,9 @@
 #include "kuseu_controller.hpp"
+#include "kuseu_view.hpp"
 
 #include "pluginterfaces/base/ustring.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include <cstring>
 
 namespace kuseu::vst3 {
 
@@ -20,6 +23,13 @@ tresult PLUGIN_API KuSeuController::initialize(FUnknown* context) {
     parameters.addParameter(STR16("ANE Direct Mode"), STR16(""), 1, 1.0, ParameterInfo::kCanAutomate, kParamAneBackend);
 
     return kResultOk;
+}
+
+IPlugView* PLUGIN_API KuSeuController::createView(FIDString name) {
+    if (name && std::strcmp(name, ViewType::kEditor) == 0) {
+        return new KuSeuMetalView();
+    }
+    return nullptr;
 }
 
 } // namespace kuseu::vst3
