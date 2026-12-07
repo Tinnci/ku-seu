@@ -108,17 +108,27 @@ std::optional<UstxProject> load_ustx(const std::filesystem::path& ustx_path) {
     std::string line;
     bool in_notes = false;
     bool has_note = false;
+    bool first_line = true;
     UstxNote cur{};
     int next_id = 0;
 
     while (std::getline(in, line)) {
+        if (first_line) {
+            first_line = false;
+            if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line = line.substr(3);
+            }
+        }
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        const bool indented = !line.empty() && (line[0] == ' ' || line[0] == '\t');
         std::string t = trim(line);
         if (t.empty() || t[0] == '#') continue;
 
-        if (t.rfind("name:", 0) == 0 && proj.name == "Untitled") {
+        if (!indented && t.rfind("name:", 0) == 0) {
             proj.name = trim(t.substr(5));
-        } else if (t.rfind("bpm:", 0) == 0) {
+        } else if (!indented && t.rfind("bpm:", 0) == 0) {
             try { proj.bpm = std::stod(trim(t.substr(4))); } catch (...) {}
         } else if (t.rfind("singer:", 0) == 0 && proj.singer == "Chiaki") {
             proj.singer = trim(t.substr(7));
@@ -340,6 +350,105 @@ bool DictionaryPhonemizer::load_from_voicebank(const VoicebankConfig& vb) {
     return any;
 }
 
+std::vector<std::string> english_g2p_fallback(const std::string& w) {
+    // High-frequency musical theater / English lexicon + digraph/vowel G2P rules
+    static const std::unordered_map<std::string, std::vector<std::string>> kLex = {
+        {"some", {"en/s","en/ah","en/m"}}, {"thing", {"en/th","en/ih","en/ng"}},
+        {"something", {"en/s","en/ah","en/m","en/th","en/ih","en/ng"}},
+        {"is", {"en/ih","en/z"}}, {"it's", {"en/ih","en/t","en/s"}}, {"its", {"en/ih","en/t","en/s"}},
+        {"the", {"en/dh","en/ax"}}, {"a", {"en/ax"}}, {"to", {"en/t","en/uw"}},
+        {"of", {"en/ah","en/v"}}, {"and", {"en/ae","en/n","en/d"}}, {"in", {"en/ih","en/n"}},
+        {"our", {"en/aw","en/er"}}, {"time", {"en/t","en/ay","en/m"}}, {"we", {"en/w","en/iy"}},
+        {"you", {"en/y","en/uw"}}, {"me", {"en/m","en/iy"}}, {"my", {"en/m","en/ay"}},
+        {"are", {"en/aa","en/r"}}, {"all", {"en/ao","en/l"}}, {"now", {"en/n","en/aw"}},
+        {"new", {"en/n","en/uw"}}, {"world", {"en/w","en/er","en/l","en/d"}},
+        {"feel", {"en/f","en/iy","en/l"}}, {"flow", {"en/f","en/l","en/ow"}},
+        {"ground", {"en/g","en/r","en/aw","en/n","en/d"}}, {"round", {"en/r","en/aw","en/n","en/d"}},
+        {"just", {"en/jh","en/ah","en/s","en/t"}}, {"done", {"en/d","en/ah","en/n"}},
+        {"day", {"en/d","en/ey"}}, {"way", {"en/w","en/ey"}}, {"say", {"en/s","en/ey"}},
+        {"move", {"en/m","en/uw","en/v"}}, {"don't", {"en/d","en/ow","en/n","en/t"}},
+        {"years", {"en/y","en/ih","en/r","en/z"}}, {"here", {"en/hh","en/ih","en/r"}},
+        {"there", {"en/dh","en/eh","en/r"}}, {"where", {"en/w","en/eh","en/r"}},
+        {"what", {"en/w","en/ah","en/t"}}, {"who", {"en/hh","en/uw"}},
+        {"hey", {"en/hh","en/ey"}}, {"know", {"en/n","en/ow"}}, {"go", {"en/g","en/ow"}},
+        {"come", {"en/k","en/ah","en/m"}}, {"one", {"en/w","en/ah","en/n"}},
+        {"out", {"en/aw","en/t"}}, {"down", {"en/d","en/aw","en/n"}},
+        {"up", {"en/ah","en/p"}}, {"on", {"en/aa","en/n"}}, {"for", {"en/f","en/ao","en/r"}},
+        {"with", {"en/w","en/ih","en/th"}}, {"that", {"en/dh","en/ae","en/t"}},
+        {"this", {"en/dh","en/ih","en/s"}}, {"from", {"en/f","en/r","en/ah","en/m"}},
+        {"have", {"en/hh","en/ae","en/v"}}, {"be", {"en/b","en/iy"}},
+        {"see", {"en/s","en/iy"}}, {"can", {"en/k","en/ae","en/n"}},
+        {"will", {"en/w","en/ih","en/l"}}, {"like", {"en/l","en/ay","en/k"}},
+        {"make", {"en/m","en/ey","en/k"}}, {"take", {"en/t","en/ey","en/k"}},
+        {"love", {"en/l","en/ah","en/v"}}, {"life", {"en/l","en/ay","en/f"}},
+        {"heart", {"en/hh","en/aa","en/r","en/t"}}, {"right", {"en/r","en/ay","en/t"}},
+        {"night", {"en/n","en/ay","en/t"}}, {"light", {"en/l","en/ay","en/t"}},
+        {"high", {"en/hh","en/ay"}}, {"sky", {"en/s","en/k","en/ay"}},
+        {"stir", {"en/s","en/t","en/er"}}, {"ring", {"en/r","en/ih","en/ng"}},
+        {"ing", {"en/ih","en/ng"}}, {"shift", {"en/sh","en/ih","en/f","en/t"}},
+        {"blur", {"en/b","en/l","en/er"}}, {"yes", {"en/y","en/eh","en/s"}},
+        {"ter", {"en/t","en/er"}}, {"gun", {"en/g","en/ah","en/n"}},
+        {"ed", {"en/eh","en/d"}}, {"ges", {"en/jh","en/ih","en/z"}},
+    };
+    if (auto it = kLex.find(w); it != kLex.end()) return it->second;
+
+    // Rule-based ARPABET G2P for any unseen English word/syllable
+    std::vector<std::string> out;
+    const size_t n = w.size();
+    for (size_t i = 0; i < n;) {
+        auto match2 = [&](const char* s) { return i + 1 < n && w[i] == s[0] && w[i + 1] == s[1]; };
+        if (match2("sh"))      { out.push_back("en/sh"); i += 2; }
+        else if (match2("ch")) { out.push_back("en/ch"); i += 2; }
+        else if (match2("th")) { out.push_back("en/th"); i += 2; }
+        else if (match2("ng")) { out.push_back("en/ng"); i += 2; }
+        else if (match2("ph")) { out.push_back("en/f");  i += 2; }
+        else if (match2("wh")) { out.push_back("en/w");  i += 2; }
+        else if (match2("ck")) { out.push_back("en/k");  i += 2; }
+        else if (match2("ee") || match2("ea")) { out.push_back("en/iy"); i += 2; }
+        else if (match2("oo")) { out.push_back("en/uw"); i += 2; }
+        else if (match2("ou") || match2("ow")) { out.push_back("en/aw"); i += 2; }
+        else if (match2("ai") || match2("ay")) { out.push_back("en/ey"); i += 2; }
+        else if (match2("oy") || match2("oi")) { out.push_back("en/oy"); i += 2; }
+        else if (match2("er") || match2("ir") || match2("ur")) { out.push_back("en/er"); i += 2; }
+        else if (match2("ar")) { out.push_back("en/aa"); out.push_back("en/r"); i += 2; }
+        else if (match2("or")) { out.push_back("en/ao"); out.push_back("en/r"); i += 2; }
+        else {
+            char c = w[i++];
+            if (c == 'e' && i == n && !out.empty()) continue; // silent trailing e
+            switch (c) {
+                case 'a': out.push_back("en/ae"); break;
+                case 'e': out.push_back("en/eh"); break;
+                case 'i': out.push_back("en/ih"); break;
+                case 'o': out.push_back("en/ao"); break;
+                case 'u': out.push_back("en/ah"); break;
+                case 'y': out.push_back(i == 1 ? "en/y" : "en/iy"); break;
+                case 'b': out.push_back("en/b"); break;
+                case 'c': out.push_back("en/k"); break;
+                case 'd': out.push_back("en/d"); break;
+                case 'f': out.push_back("en/f"); break;
+                case 'g': out.push_back("en/g"); break;
+                case 'h': out.push_back("en/hh"); break;
+                case 'j': out.push_back("en/jh"); break;
+                case 'k': out.push_back("en/k"); break;
+                case 'l': out.push_back("en/l"); break;
+                case 'm': out.push_back("en/m"); break;
+                case 'n': out.push_back("en/n"); break;
+                case 'p': out.push_back("en/p"); break;
+                case 'q': out.push_back("en/k"); break;
+                case 'r': out.push_back("en/r"); break;
+                case 's': out.push_back("en/s"); break;
+                case 't': out.push_back("en/t"); break;
+                case 'v': out.push_back("en/v"); break;
+                case 'w': out.push_back("en/w"); break;
+                case 'x': out.push_back("en/k"); out.push_back("en/s"); break;
+                case 'z': out.push_back("en/z"); break;
+                default: break;
+            }
+        }
+    }
+    return out.empty() ? std::vector<std::string>{"en/ah"} : out;
+}
+
 std::vector<std::string> DictionaryPhonemizer::lookup_word(const std::string& word, const std::string& lang) const {
     const std::string norm = normalize_word(word);
     auto dit = dicts_.find(lang);
@@ -352,6 +461,15 @@ std::vector<std::string> DictionaryPhonemizer::lookup_word(const std::string& wo
     // Check if the user passed an explicit phoneme directly (e.g. "SP", "AP", "en/ah")
     if (is_valid_phoneme(word)) return {word};
     if (is_valid_phoneme(lang + "/" + norm)) return {lang + "/" + norm};
+    if (lang == "en" && !norm.empty()) {
+        auto g2p = english_g2p_fallback(norm);
+        // Filter to valid phonemes in phonemes.json
+        std::vector<std::string> valid;
+        for (const auto& p : g2p) {
+            if (is_valid_phoneme(p)) valid.push_back(p);
+        }
+        if (!valid.empty()) return valid;
+    }
     return {lang + "/ah"};
 }
 
