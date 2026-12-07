@@ -10,10 +10,21 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(KUSEU_BUILD_VST3 "Build native VST3 plugin (requires Steinberg vst3sdk)" ON)
-option(KUSEU_BUILD_TOOLS "Build CLI tools and ANE hardware probes" ON)
+option(KUSEU_BUILD_TOOLS "Build CLI tools, tests, and ANE hardware probes" ON)
 
-if(NOT APPLE)
-  message(WARNING "ku-seu ANE backend targets macOS Apple Silicon (ARM64).")
+# Detect Homebrew ONNX Runtime C++ SDK for full in-process OpenUtau-parity DiffSinger
+find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
+  HINTS /opt/homebrew/include/onnxruntime /usr/local/include/onnxruntime
+)
+find_library(ONNXRUNTIME_LIBRARY onnxruntime
+  HINTS /opt/homebrew/lib /usr/local/lib
+)
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+  message(STATUS "Found ONNX Runtime C++ SDK: ${ONNXRUNTIME_LIBRARY}")
+  set(KUSEU_HAS_ONNXRUNTIME TRUE)
+else()
+  message(WARNING "ONNX Runtime C++ SDK not found; FullDiffSingerEngine will build in ANE-only mode.")
+  set(KUSEU_HAS_ONNXRUNTIME FALSE)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -25,11 +36,7 @@ add_library(kuseu_ane STATIC
 target_include_directories(kuseu_ane PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/ane/include
 )
-target_compile_options(kuseu_ane PRIVATE
-  -fobjc-arc
-  -O3
-  -Wall -Wextra
-)
+target_compile_options(kuseu_ane PRIVATE -fobjc-arc -O3 -Wall -Wextra)
 target_link_libraries(kuseu_ane PUBLIC
   "-framework Foundation"
   "-framework IOSurface"
@@ -37,7 +44,7 @@ target_link_libraries(kuseu_ane PUBLIC
 )
 
 # ---------------------------------------------------------------------------
-# 2. kuseu_dsp: Lock-free audio buffers & vocal DSP primitives
+# 2. kuseu_dsp: Lock-free audio buffers, Accelerate NSF source & WAV I/O
 # ---------------------------------------------------------------------------
 add_library(kuseu_dsp INTERFACE)
 target_include_directories(kuseu_dsp INTERFACE
@@ -45,13 +52,14 @@ target_include_directories(kuseu_dsp INTERFACE
 )
 
 # ---------------------------------------------------------------------------
-# 3. kuseu_ds: OpenUtau-compatible DiffSinger voicebank & pipeline
+# 3. kuseu_ds: OpenUtau-parity DiffSinger voicebank, phonemizer, ANE & ORT engine
 # ---------------------------------------------------------------------------
 add_library(kuseu_ds STATIC
   src/diffsinger/src/voicebank.cpp
   src/diffsinger/src/ane_vocoder.cpp
   src/diffsinger/src/ane_acoustic.cpp
   src/diffsinger/src/ustx.cpp
+  src/diffsinger/src/full_engine.cpp
 )
 target_include_directories(kuseu_ds PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/diffsinger/include
@@ -60,51 +68,58 @@ target_link_libraries(kuseu_ds PUBLIC
   kuseu_ane
   kuseu_dsp
 )
+if(KUSEU_HAS_ONNXRUNTIME)
+  target_compile_definitions(kuseu_ds PUBLIC KUSEU_HAS_ONNXRUNTIME=1)
+  target_include_directories(kuseu_ds PUBLIC ${ONNXRUNTIME_INCLUDE_DIR})
+  target_link_libraries(kuseu_ds PUBLIC ${ONNXRUNTIME_LIBRARY})
+endif()
 target_compile_options(kuseu_ds PRIVATE -O3 -Wall -Wextra)
 
 # ---------------------------------------------------------------------------
-# 4. Tools: kuseu_ane_probe (M-series ANE MIL benchmark + voicebank check)
+# 4. kuseu_agent: Embedded HTTP/JSON Agentic Phoneme & Render Control Server
+# ---------------------------------------------------------------------------
+add_library(kuseu_agent STATIC
+  src/agent/src/agent_server.cpp
+)
+target_include_directories(kuseu_agent PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/agent/include
+)
+target_link_libraries(kuseu_agent PUBLIC
+  kuseu_ds
+  kuseu_dsp
+)
+target_compile_options(kuseu_agent PRIVATE -O3 -Wall -Wextra)
+
+# ---------------------------------------------------------------------------
+# 5. CLI Tools & Automated Test Suite
 # ---------------------------------------------------------------------------
 if(KUSEU_BUILD_TOOLS)
-  add_executable(kuseu_ane_probe
-    tools/ane_probe/main.cpp
-  )
-  target_link_libraries(kuseu_ane_probe PRIVATE
-    kuseu_ane
-    kuseu_ds
-  )
+  add_executable(kuseu_ane_probe tools/ane_probe/main.cpp)
+  target_link_libraries(kuseu_ane_probe PRIVATE kuseu_ane kuseu_ds)
   target_compile_options(kuseu_ane_probe PRIVATE -O3 -Wall -Wextra)
 
-  add_executable(kuseu_vocoder_bench
-    tools/vocoder_bench/main.cpp
-  )
-  target_link_libraries(kuseu_vocoder_bench PRIVATE
-    kuseu_ane
-    kuseu_dsp
-  )
+  add_executable(kuseu_vocoder_bench tools/vocoder_bench/main.cpp)
+  target_link_libraries(kuseu_vocoder_bench PRIVATE kuseu_ane kuseu_dsp)
   target_compile_options(kuseu_vocoder_bench PRIVATE -O3 -Wall -Wextra)
 
-  add_executable(kuseu_synth
-    tools/synth_cli/main.cpp
-  )
-  target_link_libraries(kuseu_synth PRIVATE
-    kuseu_ds
-    kuseu_ane
-    kuseu_dsp
-  )
+  add_executable(kuseu_synth tools/synth_cli/main.cpp)
+  target_link_libraries(kuseu_synth PRIVATE kuseu_ds kuseu_ane kuseu_dsp)
   target_compile_options(kuseu_synth PRIVATE -O3 -Wall -Wextra)
 
-  add_executable(kuseu_acoustic_bench
-    tools/acoustic_bench/main.cpp
-  )
-  target_link_libraries(kuseu_acoustic_bench PRIVATE
-    kuseu_ane
-  )
+  add_executable(kuseu_acoustic_bench tools/acoustic_bench/main.cpp)
+  target_link_libraries(kuseu_acoustic_bench PRIVATE kuseu_ane)
   target_compile_options(kuseu_acoustic_bench PRIVATE -O3 -Wall -Wextra)
+
+  add_executable(kuseu-cli tools/kuseu_cli/main.cpp)
+  target_compile_options(kuseu-cli PRIVATE -O3 -Wall -Wextra)
+
+  add_executable(kuseu_tests tools/kuseu_tests/main.cpp)
+  target_link_libraries(kuseu_tests PRIVATE kuseu_agent kuseu_ds kuseu_ane kuseu_dsp)
+  target_compile_options(kuseu_tests PRIVATE -O3 -Wall -Wextra)
 endif()
 
 # ---------------------------------------------------------------------------
-# 5. VST3 Plugin (in-process native VST3 — uses ref/vst3sdk by default)
+# 6. Native In-Process VST3 Plugin + Standalone Metal UI Preview
 # ---------------------------------------------------------------------------
 if(KUSEU_BUILD_VST3)
   if(NOT DEFINED VST3_SDK_ROOT)
@@ -136,6 +151,7 @@ if(KUSEU_BUILD_VST3)
     )
     target_link_libraries(ku-seu PRIVATE
       sdk
+      kuseu_agent
       kuseu_ds
       kuseu_ane
       kuseu_dsp
@@ -173,6 +189,7 @@ if(KUSEU_BUILD_VST3)
       )
       target_link_libraries(kuseu_ui_preview PRIVATE
         sdk
+        kuseu_agent
         kuseu_ds
         kuseu_ane
         kuseu_dsp
@@ -182,7 +199,5 @@ if(KUSEU_BUILD_VST3)
       )
       set_target_properties(kuseu_ui_preview PROPERTIES OSX_ARCHITECTURES "arm64")
     endif()
-  else()
-    message(WARNING "VST3_SDK_ROOT not found at ${VST3_SDK_ROOT}; skipping ku-seu.vst3")
   endif()
 endif()

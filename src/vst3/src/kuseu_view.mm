@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "kuseu_view.hpp"
+#include "kuseu/agent/agent_server.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
 #include "kuseu/vst3/plugin_ids.hpp"
 #include "pluginterfaces/gui/iplugview.h"
@@ -111,9 +112,16 @@ constexpr int kMaxBeats = 380;
     // Vocal macro parameters (synced with VST3 controller)
     float _macros[4]; // 0:Tension, 1:Breathiness, 2:Expression, 3:PitchShift(norm)
 
-    // Inline lyric editor
+    // Inline lyric & phoneme editors
     NSTextField* _lyricField;
     int _editingNoteIdx;
+    bool _editingPhonemes; // false = lyric edit, true = direct phoneme override edit
+    std::string _statusBanner;
+
+    // Live sync with shared VocalSession (so kuseu-cli / AI agent edits appear immediately in UI)
+    std::shared_ptr<kuseu::agent::VocalSession> _session;
+    uint64_t _lastSeenRev;
+    NSTimer* _syncTimer;
 }
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl;
 - (void)renderFrame;
@@ -139,6 +147,10 @@ constexpr int kMaxBeats = 380;
         _draggingPitch = false;
         _draggingMacro = -1;
         _editingNoteIdx = -1;
+        _editingPhonemes = false;
+        _session = kuseu::agent::global_session();
+        _lastSeenRev = 0;
+        _statusBanner = "Agent API :59990 Ready · Click [Phonemes] or Double-click Note";
 
         _macros[0] = 0.58f; // Tension (Broadway belt warmth)
         _macros[1] = 0.28f; // Breathiness
@@ -202,8 +214,48 @@ constexpr int kMaxBeats = 380;
         }
 
         [self renderFrame];
+
+        // Poll shared VocalSession revision every 250ms so kuseu-cli / agent phoneme edits sync live
+        __weak KuSeuVocalStudioView* weakSelf = self;
+        _syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer* _Nonnull t) {
+            (void)t;
+            KuSeuVocalStudioView* s = weakSelf;
+            if (!s || !s->_session) return;
+            uint64_t rev = s->_session->revision();
+            if (rev != s->_lastSeenRev) {
+                s->_lastSeenRev = rev;
+                std::lock_guard<std::mutex> lk(s->_session->mutex());
+                const auto& proj = s->_session->project_locked();
+                if (!proj.notes.empty()) {
+                    s->_notes.clear();
+                    s->_projectName = proj.name;
+                    s->_bpm = proj.bpm;
+                    for (const auto& n : proj.notes) {
+                        VocalNote vn;
+                        vn.raw = n;
+                        for (const auto& ph : n.phonemes) vn.phonemes.push_back(ph.symbol);
+                        vn.vibrato_depth = n.vibrato_depth;
+                        vn.pitch_offset = n.pitch_offset;
+                        s->_notes.push_back(std::move(vn));
+                    }
+                    const auto& st = s->_session->last_stats_locked();
+                    if (st.total_ms > 0.0) {
+                        char b[128];
+                        std::snprintf(b, sizeof(b), "ANE Rendered %.0f ms (Vocoder %.1f ms) · Agent :59990",
+                                      st.total_ms, st.ane_vocoder_ms);
+                        s->_statusBanner = b;
+                    }
+                    [s renderFrame];
+                }
+            }
+        }];
     }
     return self;
+}
+
+- (void)dealloc {
+    [_syncTimer invalidate];
+    _syncTimer = nil;
 }
 
 - (BOOL)isFlipped { return YES; }
@@ -240,15 +292,25 @@ constexpr int kMaxBeats = 380;
     keyW = 58.0f;
 }
 
-- (void)beginInlineLyricEdit:(int)noteIdx rect:(NSRect)r {
+- (void)beginInlineEdit:(int)noteIdx rect:(NSRect)r phonemeMode:(bool)phMode {
     [self commitInlineLyricEdit];
     if (noteIdx < 0 || static_cast<size_t>(noteIdx) >= _notes.size()) return;
     _editingNoteIdx = noteIdx;
+    _editingPhonemes = phMode;
     _lyricField = [[NSTextField alloc] initWithFrame:r];
-    _lyricField.stringValue = [NSString stringWithUTF8String:_notes[noteIdx].raw.lyric.c_str()];
+    if (phMode) {
+        std::string joined;
+        for (size_t i = 0; i < _notes[noteIdx].phonemes.size(); ++i) {
+            if (i > 0) joined += " ";
+            joined += _notes[noteIdx].phonemes[i];
+        }
+        _lyricField.stringValue = [NSString stringWithUTF8String:joined.c_str()];
+    } else {
+        _lyricField.stringValue = [NSString stringWithUTF8String:_notes[noteIdx].raw.lyric.c_str()];
+    }
     _lyricField.font = [NSFont boldSystemFontOfSize:11];
-    _lyricField.backgroundColor = [NSColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:1.0];
-    _lyricField.textColor = [NSColor whiteColor];
+    _lyricField.backgroundColor = [NSColor colorWithRed:0.08 green:0.14 blue:0.22 alpha:1.0];
+    _lyricField.textColor = phMode ? [NSColor colorWithRed:1.0 green:0.84 blue:0.38 alpha:1.0] : [NSColor whiteColor];
     _lyricField.bordered = YES;
     _lyricField.delegate = self;
     [self addSubview:_lyricField];
@@ -258,14 +320,35 @@ constexpr int kMaxBeats = 380;
 - (void)commitInlineLyricEdit {
     if (_lyricField && _editingNoteIdx >= 0 && static_cast<size_t>(_editingNoteIdx) < _notes.size()) {
         std::string txt = [[_lyricField stringValue] UTF8String];
-        _notes[_editingNoteIdx].raw.lyric = txt;
-        _notes[_editingNoteIdx].phonemes = _phonemizer.lookup_word(txt);
+        if (_editingPhonemes) {
+            auto vr = _phonemizer.parse_and_validate_phonemes(txt, "en");
+            if (vr.valid && !vr.resolved.empty()) {
+                _notes[_editingNoteIdx].phonemes.clear();
+                for (const auto& s : vr.resolved) _notes[_editingNoteIdx].phonemes.push_back(s.symbol);
+                _notes[_editingNoteIdx].raw.has_phoneme_override = true;
+                _statusBanner = "Phonemes updated & validated OK";
+                if (_session) {
+                    _session->handle_http_request("POST", "/v1/phonemes/set",
+                        "{\"id\":" + std::to_string(_editingNoteIdx) + ",\"phonemes\":\"" + txt + "\"}");
+                }
+            } else {
+                _statusBanner = "Invalid phoneme symbol — check Chiaki phonemes.json";
+            }
+        } else {
+            _notes[_editingNoteIdx].raw.lyric = txt;
+            _notes[_editingNoteIdx].phonemes = _phonemizer.lookup_word(txt);
+            if (_session) {
+                _session->handle_http_request("POST", "/v1/notes/lyric",
+                    "{\"id\":" + std::to_string(_editingNoteIdx) + ",\"lyric\":\"" + txt + "\"}");
+            }
+        }
     }
     if (_lyricField) {
         [_lyricField removeFromSuperview];
         _lyricField = nil;
     }
     _editingNoteIdx = -1;
+    _editingPhonemes = false;
 }
 
 - (void)controlTextDidEndEditing:(NSNotification*)obj {
@@ -336,6 +419,24 @@ constexpr int kMaxBeats = 380;
                     return;
                 }
             }
+            // One-click [Edit Phonemes] button on right of expression tab bar
+            if (pt.x >= W - 226.0f && pt.x < W - 116.0f && _selectedNote >= 0) {
+                [self beginInlineEdit:_selectedNote rect:NSMakeRect(W - 320.0f, laneTop - 26.0f, 200.0f, 22.0f) phonemeMode:true];
+                [self renderFrame];
+                return;
+            }
+            // One-click [Render ANE] button
+            if (pt.x >= W - 110.0f && pt.x < W - 12.0f) {
+                _statusBanner = "Rendering phrase on Apple M6 ANE...";
+                [self renderFrame];
+                auto sess = _session;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    if (sess) {
+                        sess->handle_http_request("POST", "/v1/render", "{\"start_note\":0,\"count\":12,\"steps\":20}");
+                    }
+                });
+                return;
+            }
         } else if (pt.x >= keyW) {
             _draggingLane = true;
             [self paintExprLaneAt:pt];
@@ -359,7 +460,8 @@ constexpr int kMaxBeats = 380;
             if (pt.x >= bx && pt.x <= bx + bw && pt.y >= by && pt.y <= by + rowH) {
                 _selectedNote = i;
                 if (event.clickCount >= 2 || _tool == ToolMode::LyricEdit) {
-                    [self beginInlineLyricEdit:i rect:NSMakeRect(bx, by, std::max(64.0f, bw), std::max(20.0f, rowH))];
+                    bool phMode = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+                    [self beginInlineEdit:i rect:NSMakeRect(bx, by, std::max(96.0f, bw), std::max(22.0f, rowH)) phonemeMode:phMode];
                 } else if (_tool == ToolMode::PitchDraw) {
                     _draggingPitch = true;
                 }
@@ -585,6 +687,9 @@ constexpr int kMaxBeats = 380;
             push_rect(tx, laneTop + 20.0f, 90.0f, 2.0f, macroCol[l][0], macroCol[l][1], macroCol[l][2], 1.0f);
         }
     }
+    // One-click [Edit Phonemes] & [Render ANE] action pills
+    push_rect(W - 226.0f, laneTop + 4.0f, 108.0f, 18.0f, 0.28f, 0.22f, 0.10f, 1.0f);
+    push_rect(W - 110.0f, laneTop + 4.0f, 98.0f, 18.0f, 0.08f, 0.34f, 0.24f, 1.0f);
 
     // Paint active expression curve
     const int li = static_cast<int>(_activeLane);
@@ -721,6 +826,10 @@ constexpr int kMaxBeats = 380;
         add_txt(laneNames[l], CGRectMake(keyW + 16.0f + l * 96.0f, laneTop + 6.0f, 80, 14),
                 10, (static_cast<int>(_activeLane) == l) ? [NSColor whiteColor] : [NSColor colorWithWhite:0.60 alpha:1.0], YES);
     }
+    add_txt(@"Edit Phonemes", CGRectMake(W - 214.0f, laneTop + 6.0f, 92, 14),
+            10, [NSColor colorWithRed:1.0 green:0.84 blue:0.42 alpha:1.0], YES);
+    add_txt(@"Render ANE", CGRectMake(W - 96.0f, laneTop + 6.0f, 80, 14),
+            10, [NSColor colorWithRed:0.36 green:0.98 blue:0.72 alpha:1.0], YES);
 
     // Selected note vocal inspector in footer
     NSString* footerMsg = @"Double-click any note to edit lyric (live re-phonemize)  ·  Drag expression lane to paint  ·  Option+Scroll to zoom";

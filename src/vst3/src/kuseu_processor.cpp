@@ -1,7 +1,6 @@
 #include "kuseu_processor.hpp"
 
 #include "kuseu/ane/ane_runtime.hpp"
-#include "kuseu/diffsinger/ane_vocoder.hpp"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
@@ -9,37 +8,19 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <vector>
 
 namespace kuseu::vst3 {
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-namespace {
-
-std::vector<float> load_f32_file(const std::filesystem::path& p) {
-    std::ifstream in(p, std::ios::binary | std::ios::ate);
-    if (!in) return {};
-    const auto sz = in.tellg();
-    if (sz <= 0) return {};
-    std::vector<float> buf(static_cast<size_t>(sz) / sizeof(float));
-    in.seekg(0, std::ios::beg);
-    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(float)));
-    return buf;
-}
-
-} // namespace
-
-KuSeuProcessor::KuSeuProcessor() {
+KuSeuProcessor::KuSeuProcessor() : session_(agent::global_session()) {
     setControllerClass(FUID(kControllerUid[0], kControllerUid[1], kControllerUid[2], kControllerUid[3]));
 }
 
 KuSeuProcessor::~KuSeuProcessor() {
-    if (ane_worker_.joinable()) {
-        ane_worker_.join();
-    }
+    if (agent_server_) agent_server_->stop();
+    if (ane_worker_.joinable()) ane_worker_.join();
 }
 
 tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
@@ -49,46 +30,32 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
     addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
     addEventInput(STR16("MIDI In"), 16);
 
-    // Launch non-blocking background ANE worker to synthesize cached phrase in-process
+    // Start embedded Agentic HTTP/JSON Server on 127.0.0.1:59990 for kuseu-cli & AI agents
+    agent_server_ = std::make_unique<agent::AgentHttpServer>(session_, 59990);
+    agent_server_->start();
+
+    // Non-blocking background initialization of Chiaki voicebank + ANE vocoder + initial phrase render
     ane_worker_ = std::thread([this]() {
         namespace fs = std::filesystem;
         const char* home = std::getenv("HOME");
         if (!home) return;
-        const fs::path cache_dir = fs::path(home) / "dev/ku-seu/.cache";
-        const fs::path voc_dir = cache_dir / "chiaki_vocoder_t32";
-        const fs::path mel_path = cache_dir / "our_time_mel.bin";
-        const fs::path f0_path = cache_dir / "our_time_f0.bin";
-        if (!fs::exists(voc_dir / "model.mil") || !fs::exists(mel_path) || !fs::exists(f0_path)) {
-            ane::AneRuntime::instance().init();
-            return;
+        const fs::path vb_dir = fs::path(home) / "Library/OpenUtau/Singers/Chiaki";
+        const fs::path voc_dir = fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t32";
+        const fs::path ustx_path = fs::path(home) / "Composer/resources/OurTime_OpenUtau.ustx";
+
+        if (session_->init(vb_dir, voc_dir, ustx_path)) {
+            // Pre-render opening 12 notes of Our Time via full C++ DiffSinger + M6 ANE Vocoder
+            session_->handle_http_request("POST", "/v1/render", "{\"start_note\":0,\"count\":12,\"steps\":20}");
+            ane_ready_.store(true, std::memory_order_release);
         }
-        auto mel = load_f32_file(mel_path);
-        auto f0 = load_f32_file(f0_path);
-        if (mel.empty() || f0.empty() || mel.size() != f0.size() * 128) return;
-
-        diffsinger::AneVocoder voc;
-        if (!voc.load(voc_dir)) return;
-
-        auto pcm = voc.synthesize(mel.data(), f0.data(), static_cast<int>(f0.size()));
-        if (pcm.empty()) return;
-
-        // Place phrase at Bar 3 (Beat 8.0 @ 135 BPM = 3.5556 s = 156800 samples @ 44.1 kHz)
-        auto phrase = std::make_shared<dsp::RenderedPhrase>();
-        phrase->start_sample = static_cast<int64_t>(8.0 * (60.0 / 135.0) * 44100.0);
-        phrase->sample_rate = 44100;
-        phrase->mono_pcm = std::move(pcm);
-
-        timeline_.publish({phrase});
-        ane_ready_.store(true, std::memory_order_release);
     });
 
     return kResultOk;
 }
 
 tresult PLUGIN_API KuSeuProcessor::terminate() {
-    if (ane_worker_.joinable()) {
-        ane_worker_.join();
-    }
+    if (agent_server_) agent_server_->stop();
+    if (ane_worker_.joinable()) ane_worker_.join();
     return AudioEffect::terminate();
 }
 
@@ -111,7 +78,6 @@ tresult PLUGIN_API KuSeuProcessor::canProcessSampleSize(int32 symbolicSampleSize
 }
 
 tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
-    // 1. Apply parameter changes
     if (data.inputParameterChanges) {
         int32 num_params = data.inputParameterChanges->getParameterCount();
         for (int32 i = 0; i < num_params; ++i) {
@@ -134,7 +100,6 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
         }
     }
 
-    // 2. Process incoming MIDI events (for instant auditioning)
     if (data.inputEvents) {
         int32 count = data.inputEvents->getEventCount();
         for (int32 i = 0; i < count; ++i) {
@@ -164,19 +129,16 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
         if (out_r) out_r[i] = 0.0f;
     }
 
-    // 3. Mix lock-free ANE-rendered phrase timeline synced to DAW transport (sample-rate independent via projectTimeMusic!)
-    if (data.processContext && (data.processContext->state & ProcessContext::kPlaying)) {
+    if (session_ && data.processContext && (data.processContext->state & ProcessContext::kPlaying)) {
         const double bpm = (data.processContext->state & ProcessContext::kTempoValid && data.processContext->tempo > 0.0)
                                ? data.processContext->tempo
                                : 135.0;
         const int64_t playhead_44k = (data.processContext->state & ProcessContext::kProjectTimeMusicValid)
                                          ? static_cast<int64_t>(data.processContext->projectTimeMusic * (60.0 / bpm) * 44100.0)
                                          : data.processContext->projectTimeSamples;
-        timeline_.mix_into(playhead_44k, out_l, out_r,
-                           data.numSamples, gain_ * expression_);
+        session_->timeline().mix_into(playhead_44k, out_l, out_r, data.numSamples, gain_ * expression_);
     }
 
-    // 4. Mix subtle zero-latency vocal-formant audition monitor if MIDI note is held
     if (active_note_ >= 0 && active_vel_ > 0.0f) {
         const double midi = static_cast<double>(active_note_) + static_cast<double>(pitch_shift_);
         const double freq = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);

@@ -1,10 +1,11 @@
 #pragma once
 
-#include "kuseu/dsp/phrase_buffer.hpp"
+#include "kuseu/agent/agent_server.hpp"
 #include "kuseu/vst3/plugin_ids.hpp"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 
 #include <atomic>
+#include <memory>
 #include <thread>
 
 namespace kuseu::vst3 {
@@ -26,7 +27,8 @@ public:
     Steinberg::tresult PLUGIN_API process(Steinberg::Vst::ProcessData& data) SMTG_OVERRIDE;
 
 private:
-    dsp::LockFreePhraseTimeline timeline_;
+    std::shared_ptr<agent::VocalSession> session_;
+    std::unique_ptr<agent::AgentHttpServer> agent_server_;
     double sample_rate_ = 44100.0;
 
     // Real-time parameters
@@ -37,12 +39,12 @@ private:
     float pitch_shift_ = 0.0f;
     int diffusion_steps_ = 20;
 
-    // Lightweight MIDI monitor voice (zero-latency auditioning while ANE renders)
+    // Lightweight MIDI monitor voice
     int active_note_ = -1;
     float active_vel_ = 0.0f;
     double phase_ = 0.0;
 
-    // Background ANE synthesis worker (never blocks DAW audio/UI thread)
+    // Background ANE synthesis worker
     std::thread ane_worker_;
     std::atomic<bool> ane_ready_{false};
 };

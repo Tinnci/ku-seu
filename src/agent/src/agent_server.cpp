@@ -1,0 +1,442 @@
+#include "kuseu/agent/agent_server.hpp"
+#include "kuseu/dsp/wav_writer.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+
+namespace kuseu::agent {
+
+namespace {
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string json_get_string(const std::string& body, const std::string& key, const std::string& def = "") {
+    auto pos = body.find("\"" + key + "\"");
+    if (pos == std::string::npos) return def;
+    auto colon = body.find(':', pos + key.size() + 2);
+    if (colon == std::string::npos) return def;
+    auto q1 = body.find('"', colon + 1);
+    if (q1 == std::string::npos) return def;
+    std::string val;
+    for (size_t i = q1 + 1; i < body.size(); ++i) {
+        if (body[i] == '\\' && i + 1 < body.size()) {
+            val.push_back(body[++i]);
+        } else if (body[i] == '"') {
+            break;
+        } else {
+            val.push_back(body[i]);
+        }
+    }
+    return val;
+}
+
+int json_get_int(const std::string& body, const std::string& key, int def = 0) {
+    auto pos = body.find("\"" + key + "\"");
+    if (pos == std::string::npos) return def;
+    auto colon = body.find(':', pos + key.size() + 2);
+    if (colon == std::string::npos) return def;
+    return std::atoi(body.c_str() + colon + 1);
+}
+
+std::vector<float> json_get_float_array(const std::string& body, const std::string& key) {
+    std::vector<float> out;
+    auto pos = body.find("\"" + key + "\"");
+    if (pos == std::string::npos) return out;
+    auto lb = body.find('[', pos);
+    auto rb = body.find(']', lb);
+    if (lb == std::string::npos || rb == std::string::npos) return out;
+    std::string sub = body.substr(lb + 1, rb - lb - 1);
+    std::replace(sub.begin(), sub.end(), ',', ' ');
+    std::istringstream iss(sub);
+    float v = 0.0f;
+    while (iss >> v) out.push_back(v);
+    return out;
+}
+
+std::string note_to_json(const diffsinger::UstxNote& n) {
+    std::ostringstream ss;
+    ss << "{"
+       << "\"id\":" << n.id
+       << ",\"beat\":" << (static_cast<double>(n.position_ticks) / 480.0)
+       << ",\"duration_beats\":" << (static_cast<double>(n.duration_ticks) / 480.0)
+       << ",\"midi\":" << n.midi_note
+       << ",\"lyric\":\"" << json_escape(n.lyric) << "\""
+       << ",\"lang\":\"" << json_escape(n.lang) << "\""
+       << ",\"override\":" << (n.has_phoneme_override ? "true" : "false")
+       << ",\"tension\":" << n.tension
+       << ",\"breathiness\":" << n.breathiness
+       << ",\"velocity\":" << n.velocity
+       << ",\"pitch_offset\":" << n.pitch_offset
+       << ",\"vibrato_depth\":" << n.vibrato_depth
+       << ",\"phonemes\":[";
+    for (size_t i = 0; i < n.phonemes.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << "{\"symbol\":\"" << json_escape(n.phonemes[i].symbol)
+           << "\",\"ratio\":" << n.phonemes[i].duration_ratio
+           << ",\"vowel\":" << (n.phonemes[i].is_vowel ? "true" : "false") << "}";
+    }
+    ss << "]}";
+    return ss.str();
+}
+
+} // namespace
+
+bool VocalSession::init(const std::filesystem::path& voicebank_dir,
+                        const std::filesystem::path& compiled_ane_vocoder_dir,
+                        const std::filesystem::path& initial_ustx) {
+    std::lock_guard<std::mutex> lk(mu_);
+    bool ok = engine_.load(voicebank_dir, compiled_ane_vocoder_dir);
+    if (!initial_ustx.empty() && std::filesystem::exists(initial_ustx)) {
+        if (auto p = diffsinger::load_ustx(initial_ustx)) {
+            project_ = std::move(*p);
+            synth_params_.bpm = project_.bpm;
+            engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        }
+    }
+    revision_.fetch_add(1, std::memory_order_release);
+    return ok;
+}
+
+std::string VocalSession::handle_http_request(const std::string& method,
+                                              const std::string& path,
+                                              const std::string& body) {
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // Strip query string
+    std::string route = path;
+    std::string query;
+    if (auto q = path.find('?'); q != std::string::npos) {
+        route = path.substr(0, q);
+        query = path.substr(q + 1);
+    }
+
+    if (method == "GET" && route == "/v1/status") {
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"engine\":\"ku-seu\",\"ane_ready\":" << (engine_.is_loaded() ? "true" : "false")
+           << ",\"singer\":\"" << json_escape(engine_.voicebank().name) << "\""
+           << ",\"project\":\"" << json_escape(project_.name) << "\""
+           << ",\"bpm\":" << project_.bpm
+           << ",\"note_count\":" << project_.notes.size()
+           << ",\"vocab_size\":" << engine_.phonemizer().vocab_size()
+           << ",\"revision\":" << revision_.load()
+           << ",\"last_render\":{\"total_ms\":" << last_stats_.total_ms
+           << ",\"acoustic_ms\":" << last_stats_.acoustic_ms
+           << ",\"ane_vocoder_ms\":" << last_stats_.ane_vocoder_ms
+           << ",\"samples\":" << last_stats_.num_samples << "}"
+           << ",\"languages\":[";
+        auto langs = engine_.phonemizer().supported_languages();
+        for (size_t i = 0; i < langs.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "\"" << langs[i] << "\"";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    if (method == "GET" && route == "/v1/notes") {
+        int offset = 0, limit = 64;
+        if (auto p = query.find("offset="); p != std::string::npos) offset = std::atoi(query.c_str() + p + 7);
+        if (auto p = query.find("limit="); p != std::string::npos) limit = std::atoi(query.c_str() + p + 6);
+        offset = std::max(0, offset);
+        limit = std::clamp(limit, 1, 512);
+
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"total\":" << project_.notes.size() << ",\"notes\":[";
+        int emitted = 0;
+        for (size_t i = static_cast<size_t>(offset); i < project_.notes.size() && emitted < limit; ++i, ++emitted) {
+            if (emitted > 0) ss << ",";
+            ss << note_to_json(project_.notes[i]);
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    if (method == "POST" && route == "/v1/notes/lyric") {
+        int id = json_get_int(body, "id", -1);
+        std::string lyric = json_get_string(body, "lyric");
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        n.lyric = lyric;
+        n.has_phoneme_override = false;
+        engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/phonemes/validate") {
+        std::string spec = json_get_string(body, "phonemes");
+        std::string lang = json_get_string(body, "lang", project_.default_lang);
+        auto vr = engine_.phonemizer().parse_and_validate_phonemes(spec, lang);
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"valid\":" << (vr.valid ? "true" : "false") << ",\"resolved\":[";
+        for (size_t i = 0; i < vr.resolved.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "\"" << json_escape(vr.resolved[i].symbol) << "\"";
+        }
+        ss << "],\"invalid\":[";
+        for (size_t i = 0; i < vr.invalid_symbols.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "\"" << json_escape(vr.invalid_symbols[i]) << "\"";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    if (method == "POST" && route == "/v1/phonemes/set") {
+        int id = json_get_int(body, "id", -1);
+        std::string spec = json_get_string(body, "phonemes");
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        auto vr = engine_.phonemizer().parse_and_validate_phonemes(spec, n.lang);
+        if (!vr.valid) {
+            std::ostringstream ss;
+            ss << "{\"ok\":false,\"error\":\"unrecognized phonemes\",\"invalid\":[";
+            for (size_t i = 0; i < vr.invalid_symbols.size(); ++i) {
+                if (i > 0) ss << ",";
+                ss << "\"" << json_escape(vr.invalid_symbols[i]) << "\"";
+            }
+            ss << "]}";
+            return ss.str();
+        }
+        n.phonemes = std::move(vr.resolved);
+        n.has_phoneme_override = true;
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/phonemes/timing") {
+        int id = json_get_int(body, "id", -1);
+        auto ratios = json_get_float_array(body, "ratios");
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        if (ratios.size() != n.phonemes.size()) {
+            return "{\"ok\":false,\"error\":\"ratios length must match phoneme count\"}";
+        }
+        float sum = 0.0f;
+        for (float r : ratios) sum += std::max(0.01f, r);
+        for (size_t i = 0; i < ratios.size(); ++i) {
+            n.phonemes[i].duration_ratio = std::max(0.01f, ratios[i]) / sum;
+        }
+        n.has_phoneme_override = true;
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/phonemes/preset") {
+        int id = json_get_int(body, "id", -1);
+        std::string preset = json_get_string(body, "preset");
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        if (!diffsinger::DictionaryPhonemizer::apply_articulation_preset(n, preset)) {
+            return "{\"ok\":false,\"error\":\"unknown preset (use belting|legato|staccato|breathy|whisper|operatic)\"}";
+        }
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/ustx/load") {
+        std::string upath = json_get_string(body, "path");
+        auto p = diffsinger::load_ustx(upath);
+        if (!p) return "{\"ok\":false,\"error\":\"failed to load ustx\"}";
+        project_ = std::move(*p);
+        synth_params_.bpm = project_.bpm;
+        engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        revision_.fetch_add(1, std::memory_order_release);
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"project\":\"" << json_escape(project_.name)
+           << "\",\"notes\":" << project_.notes.size() << ",\"bpm\":" << project_.bpm << "}";
+        return ss.str();
+    }
+
+    if (method == "POST" && route == "/v1/ustx/save") {
+        std::string upath = json_get_string(body, "path");
+        if (!diffsinger::save_ustx(project_, upath)) {
+            return "{\"ok\":false,\"error\":\"failed to save ustx\"}";
+        }
+        return std::string("{\"ok\":true,\"saved\":\"") + json_escape(upath) + "\"}";
+    }
+
+    if (method == "POST" && route == "/v1/render") {
+        int start_note = std::max(0, json_get_int(body, "start_note", 0));
+        int count = json_get_int(body, "count", static_cast<int>(project_.notes.size()));
+        int steps = json_get_int(body, "steps", synth_params_.diffusion_steps);
+        std::string wav_out = json_get_string(body, "wav_out");
+
+        if (project_.notes.empty() || static_cast<size_t>(start_note) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"no notes in range\"}";
+        }
+        size_t end_note = std::min(project_.notes.size(), static_cast<size_t>(start_note + std::max(1, count)));
+        std::vector<diffsinger::UstxNote> slice(
+            project_.notes.begin() + start_note, project_.notes.begin() + static_cast<ptrdiff_t>(end_note));
+
+        synth_params_.bpm = project_.bpm;
+        synth_params_.diffusion_steps = std::clamp(steps, 1, 50);
+
+        diffsinger::FullSynthStats stats{};
+        auto phrase = engine_.synthesize_notes(std::move(slice), synth_params_, &stats);
+        if (!phrase) {
+            return "{\"ok\":false,\"error\":\"synthesis failed\"}";
+        }
+        last_stats_ = stats;
+        timeline_.publish({phrase});
+        revision_.fetch_add(1, std::memory_order_release);
+
+        bool wav_saved = false;
+        if (!wav_out.empty()) {
+            wav_saved = dsp::write_wav_pcm16(wav_out, phrase->mono_pcm.data(),
+                                             phrase->mono_pcm.size(),
+                                             static_cast<uint32_t>(phrase->sample_rate));
+        }
+        const double audio_sec = static_cast<double>(phrase->mono_pcm.size()) / static_cast<double>(phrase->sample_rate);
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"audio_sec\":" << audio_sec
+           << ",\"samples\":" << stats.num_samples
+           << ",\"frames\":" << stats.num_frames
+           << ",\"phonemes\":" << stats.num_phonemes
+           << ",\"acoustic_ms\":" << stats.acoustic_ms
+           << ",\"nsf_ms\":" << stats.nsf_ms
+           << ",\"ane_vocoder_ms\":" << stats.ane_vocoder_ms
+           << ",\"total_ms\":" << stats.total_ms
+           << ",\"wav_saved\":" << (wav_saved ? "true" : "false") << "}";
+        return ss.str();
+    }
+
+    return "{\"ok\":false,\"error\":\"unknown endpoint\"}";
+}
+
+AgentHttpServer::AgentHttpServer(std::shared_ptr<VocalSession> session, uint16_t port)
+    : session_(std::move(session)), port_(port) {}
+
+AgentHttpServer::~AgentHttpServer() {
+    stop();
+}
+
+bool AgentHttpServer::start() {
+    if (running_.load()) return true;
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) return false;
+
+    int opt = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port_);
+
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        return false;
+    }
+    if (::listen(listen_fd_, 16) < 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        return false;
+    }
+
+    running_.store(true, std::memory_order_release);
+    worker_ = std::thread(&AgentHttpServer::serve_loop, this);
+    return true;
+}
+
+void AgentHttpServer::stop() {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    if (listen_fd_ >= 0) {
+        ::shutdown(listen_fd_, SHUT_RDWR);
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+void AgentHttpServer::serve_loop() {
+    while (running_.load(std::memory_order_acquire)) {
+        sockaddr_in cli{};
+        socklen_t clen = sizeof(cli);
+        int fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &clen);
+        if (fd < 0) continue;
+
+        std::string req;
+        char buf[4096];
+        ssize_t n = 0;
+        size_t content_len = 0;
+        size_t hdr_end = std::string::npos;
+
+        while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+            req.append(buf, static_cast<size_t>(n));
+            if (hdr_end == std::string::npos) {
+                hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    auto cl = req.find("Content-Length:");
+                    if (cl == std::string::npos) cl = req.find("content-length:");
+                    if (cl != std::string::npos && cl < hdr_end) {
+                        content_len = static_cast<size_t>(std::atoi(req.c_str() + cl + 15));
+                    }
+                }
+            }
+            if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) {
+                break;
+            }
+        }
+
+        std::string method = "GET", path = "/", body;
+        if (hdr_end != std::string::npos) {
+            std::istringstream first(req.substr(0, req.find("\r\n")));
+            first >> method >> path;
+            body = req.substr(hdr_end + 4, content_len);
+        }
+
+        std::string resp_json = session_
+            ? session_->handle_http_request(method, path, body)
+            : "{\"ok\":false,\"error\":\"no session\"}";
+
+        std::ostringstream http;
+        http << "HTTP/1.1 200 OK\r\n"
+             << "Content-Type: application/json\r\n"
+             << "Content-Length: " << resp_json.size() << "\r\n"
+             << "Connection: close\r\n\r\n"
+             << resp_json;
+        const std::string wire = http.str();
+        ::send(fd, wire.data(), wire.size(), 0);
+        ::close(fd);
+    }
+}
+
+std::shared_ptr<VocalSession> global_session() {
+    static std::shared_ptr<VocalSession> g = std::make_shared<VocalSession>();
+    return g;
+}
+
+} // namespace kuseu::agent

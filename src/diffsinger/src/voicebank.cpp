@@ -142,7 +142,11 @@ std::optional<VoicebankConfig> load_voicebank(const std::filesystem::path& voice
 
     for (const auto& [k, v] : ds_kv) {
         if (k.rfind("dictionaries.", 0) == 0) {
-            cfg.dictionaries[k.substr(13)] = fs::weakly_canonical(voicebank_dir / v);
+            fs::path cand = fs::weakly_canonical(voicebank_dir / v);
+            if (!fs::exists(cand) && v.rfind("../", 0) == 0) {
+                cand = fs::weakly_canonical(voicebank_dir / v.substr(3));
+            }
+            cfg.dictionaries[k.substr(13)] = cand;
         }
     }
 
