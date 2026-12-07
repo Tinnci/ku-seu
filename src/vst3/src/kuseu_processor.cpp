@@ -164,9 +164,15 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
         if (out_r) out_r[i] = 0.0f;
     }
 
-    // 3. Mix lock-free ANE-rendered phrase timeline synced to DAW transport
+    // 3. Mix lock-free ANE-rendered phrase timeline synced to DAW transport (sample-rate independent via projectTimeMusic!)
     if (data.processContext && (data.processContext->state & ProcessContext::kPlaying)) {
-        timeline_.mix_into(data.processContext->projectTimeSamples, out_l, out_r,
+        const double bpm = (data.processContext->state & ProcessContext::kTempoValid && data.processContext->tempo > 0.0)
+                               ? data.processContext->tempo
+                               : 135.0;
+        const int64_t playhead_44k = (data.processContext->state & ProcessContext::kProjectTimeMusicValid)
+                                         ? static_cast<int64_t>(data.processContext->projectTimeMusic * (60.0 / bpm) * 44100.0)
+                                         : data.processContext->projectTimeSamples;
+        timeline_.mix_into(playhead_44k, out_l, out_r,
                            data.numSamples, gain_ * expression_);
     }
 
