@@ -1,13 +1,19 @@
 #pragma once
 
 #include "public.sdk/source/common/pluginview.h"
+#include "public.sdk/source/vst/vsteditcontroller.h"
 
 namespace kuseu::vst3 {
 
-// Native Cocoa + Metal GPU-accelerated Piano-Roll IPlugView for ku-seu.vst3.
+// Vocal-centered native Cocoa + Metal Studio IPlugView for ku-seu.vst3:
+// - Continuous F0 pitch & vibrato curve overlay (with interactive Pitch Draw tool)
+// - Live DiffSinger phoneme chips (consonant/vowel color-coded) below every note
+// - Double-click inline lyric editing with instant dictionary re-phonemization
+// - 4 switchable paintable vocal expression lanes (Tension, Breathiness, Dynamics, Gender)
+// - Bi-directional VST3 parameter controls (wired to EditController) + ANE telemetry HUD
 class KuSeuMetalView : public Steinberg::CPluginView {
 public:
-    KuSeuMetalView();
+    explicit KuSeuMetalView(Steinberg::Vst::EditController* controller = nullptr);
     ~KuSeuMetalView() override;
 
     Steinberg::tresult PLUGIN_API isPlatformTypeSupported(Steinberg::FIDString type) SMTG_OVERRIDE;
@@ -17,7 +23,8 @@ public:
     Steinberg::tresult PLUGIN_API canResize() SMTG_OVERRIDE { return Steinberg::kResultTrue; }
 
 private:
-    void* ns_view_ = nullptr; // retained KuSeuPianoRollNSView*
+    Steinberg::Vst::EditController* controller_ = nullptr;
+    void* ns_view_ = nullptr; // retained KuSeuVocalStudioView*
 };
 
 } // namespace kuseu::vst3

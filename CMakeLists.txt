@@ -155,6 +155,33 @@ if(KUSEU_BUILD_VST3)
       BUNDLE_IDENTIFIER "com.kuseu.vst3"
       COMPANY_NAME "ku-seu"
     )
+
+    if(KUSEU_BUILD_TOOLS)
+      add_executable(kuseu_ui_preview
+        tools/ui_preview/main.mm
+        src/vst3/src/kuseu_view.hpp
+        src/vst3/src/kuseu_view.mm
+      )
+      set_source_files_properties(
+        tools/ui_preview/main.mm
+        src/vst3/src/kuseu_view.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc"
+      )
+      target_include_directories(kuseu_ui_preview PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/vst3/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/vst3/src
+      )
+      target_link_libraries(kuseu_ui_preview PRIVATE
+        sdk
+        kuseu_ds
+        kuseu_ane
+        kuseu_dsp
+        "-framework AppKit"
+        "-framework Metal"
+        "-framework QuartzCore"
+      )
+      set_target_properties(kuseu_ui_preview PROPERTIES OSX_ARCHITECTURES "arm64")
+    endif()
   else()
     message(WARNING "VST3_SDK_ROOT not found at ${VST3_SDK_ROOT}; skipping ku-seu.vst3")
   endif()

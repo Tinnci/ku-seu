@@ -27,7 +27,7 @@ tresult PLUGIN_API KuSeuController::initialize(FUnknown* context) {
 
 IPlugView* PLUGIN_API KuSeuController::createView(FIDString name) {
     if (name && std::strcmp(name, ViewType::kEditor) == 0) {
-        return new KuSeuMetalView();
+        return new KuSeuMetalView(this);
     }
     return nullptr;
 }
