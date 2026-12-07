@@ -77,6 +77,7 @@ if(KUSEU_BUILD_TOOLS)
   )
   target_link_libraries(kuseu_vocoder_bench PRIVATE
     kuseu_ane
+    kuseu_dsp
   )
   target_compile_options(kuseu_vocoder_bench PRIVATE -O3 -Wall -Wextra)
 endif()
@@ -115,7 +116,18 @@ if(KUSEU_BUILD_VST3)
       kuseu_ane
       kuseu_dsp
     )
-    set_target_properties(ku-seu PROPERTIES OSX_ARCHITECTURES "arm64")
+    set_target_properties(ku-seu PROPERTIES
+      OSX_ARCHITECTURES "arm64"
+      MACOSX_BUNDLE_BUNDLE_NAME "ku-seu"
+      MACOSX_BUNDLE_GUI_IDENTIFIER "com.kuseu.vst3"
+      MACOSX_BUNDLE_BUNDLE_VERSION "0.1.0"
+      MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
+      MACOSX_BUNDLE_INFO_STRING "ku-seu ANE Neural Vocal Synthesizer"
+    )
+    smtg_target_set_bundle(ku-seu
+      BUNDLE_IDENTIFIER "com.kuseu.vst3"
+      COMPANY_NAME "ku-seu"
+    )
   else()
     message(WARNING "VST3_SDK_ROOT not found at ${VST3_SDK_ROOT}; skipping ku-seu.vst3")
   endif()

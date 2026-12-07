@@ -106,6 +106,8 @@ def conv_transpose_to_polyphase(w_ct: np.ndarray, stride: int, pad_l: int, pad_r
 
 
 def compile_vocoder(onnx_path: Path, out_dir: Path, frames: int, hop_size: int = 512):
+    if frames % 16 != 0:
+        raise ValueError(f"frames ({frames}) must be a multiple of 16 so FP32 rows align to ANE 64-byte IOSurface stride")
     model = onnx.load(str(onnx_path))
     g = model.graph
     inits = {t.name: numpy_helper.to_array(t) for t in g.initializer}

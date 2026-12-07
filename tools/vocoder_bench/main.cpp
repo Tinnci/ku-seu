@@ -1,8 +1,11 @@
 #include "kuseu/ane/ane_runtime.hpp"
+#include "kuseu/dsp/nsf_source.hpp"
+#include "kuseu/dsp/wav_writer.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -27,10 +30,16 @@ std::vector<uint8_t> read_bytes(const std::filesystem::path& p) {
     return buf;
 }
 
-// Tiny manifest.json parser for frames / samples / weights list
+std::vector<float> read_floats(const std::filesystem::path& p) {
+    auto b = read_bytes(p);
+    std::vector<float> f(b.size() / sizeof(float));
+    std::memcpy(f.data(), b.data(), f.size() * sizeof(float));
+    return f;
+}
+
 struct Manifest {
-    int frames = 64;
-    int samples = 32768;
+    int frames = 32;
+    int samples = 16384;
     std::vector<std::pair<std::string, std::string>> weights;
 };
 
@@ -43,7 +52,7 @@ Manifest parse_manifest(const std::string& json) {
         if (pos == std::string::npos) return def;
         return std::atoi(json.c_str() + pos + 1);
     };
-    m.frames = find_int("frames", 64);
+    m.frames = find_int("frames", 32);
     m.samples = find_int("samples", m.frames * 512);
 
     size_t pos = 0;
@@ -66,13 +75,25 @@ Manifest parse_manifest(const std::string& json) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <compiled_mil_dir> [iters]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <compiled_mil_dir> [iters] [--ref <ref_dir>] [--wav <out.wav>]\n", argv[0]);
         return 1;
     }
 
     namespace fs = std::filesystem;
     const fs::path dir(argv[1]);
-    const int iters = (argc > 2) ? std::atoi(argv[2]) : 20;
+    int iters = 20;
+    fs::path ref_dir;
+    fs::path wav_out;
+
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--ref") == 0 && i + 1 < argc) {
+            ref_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--wav") == 0 && i + 1 < argc) {
+            wav_out = argv[++i];
+        } else {
+            iters = std::atoi(argv[i]);
+        }
+    }
 
     std::printf("=== ku-seu ANE Real Vocoder Benchmark (%s) ===\n", dir.c_str());
 
@@ -84,7 +105,7 @@ int main(int argc, char** argv) {
 
     const std::string mil = read_text(dir / "model.mil");
     const Manifest manifest = parse_manifest(read_text(dir / "manifest.json"));
-    std::printf("Loaded MIL (%zu bytes), %zu FP16 weight blobs, frames=%d, samples=%d (%.2f s audio @ 44.1kHz)\n",
+    std::printf("Loaded MIL (%zu bytes), %zu FP16 weight blobs, frames=%d, samples=%d (%.2f s @ 44.1kHz)\n",
                 mil.size(), manifest.weights.size(), manifest.frames, manifest.samples,
                 static_cast<double>(manifest.samples) / 44100.0);
 
@@ -98,28 +119,41 @@ int main(int argc, char** argv) {
     const size_t har_bytes = static_cast<size_t>(manifest.samples) * sizeof(float);
     const size_t wav_bytes = static_cast<size_t>(manifest.samples) * sizeof(float);
 
-    std::printf("Compiling full NSF-HiFiGAN generator on Apple Neural Engine...\n");
     auto kernel = rt.compile(mil, weights, {mel_bytes, har_bytes}, {wav_bytes});
     if (!kernel) {
         std::fprintf(stderr, "ERROR: ANE compilation of NSF-HiFiGAN vocoder failed\n");
         return 2;
     }
-
     std::printf("ANE Compile: %.1f ms | Load: %.1f ms\n",
                 kernel->stats().compile_ms, kernel->stats().load_ms);
 
-    // Synthetic test excitation: flat log-mel + 220 Hz sine harmonic source
-    std::vector<float> mel(128 * manifest.frames, -4.0f);
-    std::vector<float> har(manifest.samples, 0.0f);
-    for (int i = 0; i < manifest.samples; ++i) {
-        har[i] = 0.1f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / 44100.0f);
-    }
-    std::vector<float> wav(manifest.samples, 0.0f);
+    std::vector<float> mel;
+    std::vector<float> har;
+    std::vector<float> ref_wav;
+    double nsf_ms = 0.0;
 
+    if (!ref_dir.empty() && fs::exists(ref_dir / "ref_mel.bin")) {
+        mel = read_floats(ref_dir / "ref_mel.bin");
+        har = read_floats(ref_dir / "ref_har.bin");
+        if (fs::exists(ref_dir / "ref_wav.bin")) {
+            ref_wav = read_floats(ref_dir / "ref_wav.bin");
+        }
+        std::printf("Loaded ORT reference tensors from %s (mel=%zu, har=%zu, ref_wav=%zu)\n",
+                    ref_dir.c_str(), mel.size(), har.size(), ref_wav.size());
+    } else {
+        mel.assign(static_cast<size_t>(128) * manifest.frames, -4.0f);
+        std::vector<float> f0(static_cast<size_t>(manifest.frames), 277.18f); // D-flat4 ("Our Time" tonic!)
+        kuseu::dsp::NsfSourceConfig nsf_cfg{};
+        const auto tn0 = std::chrono::steady_clock::now();
+        har = kuseu::dsp::synthesize_nsf_source(f0.data(), manifest.frames, nsf_cfg);
+        nsf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tn0).count();
+        std::printf("Synthesized NSF harmonic source via Accelerate/vDSP in %.3f ms\n", nsf_ms);
+    }
+
+    std::vector<float> wav(static_cast<size_t>(manifest.samples), 0.0f);
     kernel->write_input(0, mel.data(), mel_bytes);
     kernel->write_input(1, har.data(), har_bytes);
 
-    // Warmup
     for (int i = 0; i < 5; ++i) {
         if (!kernel->eval()) return 3;
     }
@@ -139,8 +173,7 @@ int main(int argc, char** argv) {
     float peak = 0.0f;
     for (float s : wav) {
         rms += static_cast<double>(s) * s;
-        float a = std::fabs(s);
-        if (a > peak) peak = a;
+        peak = std::max(peak, std::fabs(s));
     }
     rms = std::sqrt(rms / wav.size());
 
@@ -149,6 +182,34 @@ int main(int argc, char** argv) {
     std::printf("  Audio length : %.2f ms (%d samples @ 44.1 kHz)\n", audio_ms, manifest.samples);
     std::printf("  ANE Eval     : %.3f ms / phrase  (%.1fx real-time, RTF=%.5f)\n", avg_ms, 1.0 / rtf, rtf);
     std::printf("  Output PCM   : peak=%.4f, rms=%.4f\n", peak, rms);
+
+    if (ref_wav.size() == wav.size()) {
+        double dot = 0.0, na = 0.0, nb = 0.0, mse = 0.0, max_diff = 0.0;
+        for (size_t i = 0; i < wav.size(); ++i) {
+            const double a = wav[i];
+            const double b = ref_wav[i];
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+            const double d = std::fabs(a - b);
+            mse += d * d;
+            if (d > max_diff) max_diff = d;
+        }
+        const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+        const double rmse = std::sqrt(mse / wav.size());
+        std::printf("  vs ORT FP32  : cosine_sim=%.6f | RMSE=%.6f | max_abs_diff=%.6f\n",
+                    cos_sim, rmse, max_diff);
+    }
+
+    if (!wav_out.empty()) {
+        if (kuseu::dsp::write_wav_pcm16(wav_out, wav.data(), wav.size(), 44100)) {
+            std::printf("  WAV Written  : %s (%zu samples @ 44.1 kHz 16-bit PCM)\n",
+                        wav_out.c_str(), wav.size());
+        } else {
+            std::fprintf(stderr, "ERROR: Failed to write WAV to %s\n", wav_out.c_str());
+            return 4;
+        }
+    }
     std::printf("============================================================\n");
     return 0;
 }
