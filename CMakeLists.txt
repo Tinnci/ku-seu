@@ -1,0 +1,122 @@
+cmake_minimum_required(VERSION 3.25)
+project(ku-seu VERSION 0.1.0 LANGUAGES C CXX OBJCXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(KUSEU_BUILD_VST3 "Build native VST3 plugin (requires Steinberg vst3sdk)" ON)
+option(KUSEU_BUILD_TOOLS "Build CLI tools and ANE hardware probes" ON)
+
+if(NOT APPLE)
+  message(WARNING "ku-seu ANE backend targets macOS Apple Silicon (ARM64).")
+endif()
+
+# ---------------------------------------------------------------------------
+# 1. kuseu_ane: Direct Apple Neural Engine runtime (_ANEInMemoryModel + MIL)
+# ---------------------------------------------------------------------------
+add_library(kuseu_ane STATIC
+  src/ane/src/ane_runtime.mm
+)
+target_include_directories(kuseu_ane PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/ane/include
+)
+target_compile_options(kuseu_ane PRIVATE
+  -fobjc-arc
+  -O3
+  -Wall -Wextra
+)
+target_link_libraries(kuseu_ane PUBLIC
+  "-framework Foundation"
+  "-framework IOSurface"
+  "-framework Accelerate"
+)
+
+# ---------------------------------------------------------------------------
+# 2. kuseu_dsp: Lock-free audio buffers & vocal DSP primitives
+# ---------------------------------------------------------------------------
+add_library(kuseu_dsp INTERFACE)
+target_include_directories(kuseu_dsp INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/include
+)
+
+# ---------------------------------------------------------------------------
+# 3. kuseu_ds: OpenUtau-compatible DiffSinger voicebank & pipeline
+# ---------------------------------------------------------------------------
+add_library(kuseu_ds STATIC
+  src/diffsinger/src/voicebank.cpp
+)
+target_include_directories(kuseu_ds PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/diffsinger/include
+)
+target_link_libraries(kuseu_ds PUBLIC
+  kuseu_ane
+  kuseu_dsp
+)
+target_compile_options(kuseu_ds PRIVATE -O3 -Wall -Wextra)
+
+# ---------------------------------------------------------------------------
+# 4. Tools: kuseu_ane_probe (M-series ANE MIL benchmark + voicebank check)
+# ---------------------------------------------------------------------------
+if(KUSEU_BUILD_TOOLS)
+  add_executable(kuseu_ane_probe
+    tools/ane_probe/main.cpp
+  )
+  target_link_libraries(kuseu_ane_probe PRIVATE
+    kuseu_ane
+    kuseu_ds
+  )
+  target_compile_options(kuseu_ane_probe PRIVATE -O3 -Wall -Wextra)
+
+  add_executable(kuseu_vocoder_bench
+    tools/vocoder_bench/main.cpp
+  )
+  target_link_libraries(kuseu_vocoder_bench PRIVATE
+    kuseu_ane
+  )
+  target_compile_options(kuseu_vocoder_bench PRIVATE -O3 -Wall -Wextra)
+endif()
+
+# ---------------------------------------------------------------------------
+# 5. VST3 Plugin (in-process native VST3 — uses ref/vst3sdk by default)
+# ---------------------------------------------------------------------------
+if(KUSEU_BUILD_VST3)
+  if(NOT DEFINED VST3_SDK_ROOT)
+    set(VST3_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/ref/vst3sdk")
+  endif()
+  if(EXISTS "${VST3_SDK_ROOT}/CMakeLists.txt")
+    set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
+    set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
+    set(SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${VST3_SDK_ROOT} ${CMAKE_BINARY_DIR}/vst3sdk EXCLUDE_FROM_ALL)
+    smtg_enable_vst3_sdk()
+
+    smtg_add_vst3plugin(ku-seu
+      src/vst3/include/kuseu/vst3/plugin_ids.hpp
+      src/vst3/src/kuseu_processor.hpp
+      src/vst3/src/kuseu_processor.cpp
+      src/vst3/src/kuseu_controller.hpp
+      src/vst3/src/kuseu_controller.cpp
+      src/vst3/src/kuseu_factory.cpp
+    )
+    target_include_directories(ku-seu PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/vst3/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/vst3/src
+    )
+    target_link_libraries(ku-seu PRIVATE
+      sdk
+      kuseu_ds
+      kuseu_ane
+      kuseu_dsp
+    )
+    set_target_properties(ku-seu PROPERTIES OSX_ARCHITECTURES "arm64")
+  else()
+    message(WARNING "VST3_SDK_ROOT not found at ${VST3_SDK_ROOT}; skipping ku-seu.vst3")
+  endif()
+endif()

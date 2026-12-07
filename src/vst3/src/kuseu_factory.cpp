@@ -1,0 +1,36 @@
+#include "kuseu_controller.hpp"
+#include "kuseu_processor.hpp"
+
+#include "public.sdk/source/main/pluginfactory.h"
+
+#define stringPluginName "ku-seu"
+
+BEGIN_FACTORY_DEF("ku-seu", "https://github.com/ku-seu/ku-seu", "mailto:dev@ku-seu.local")
+
+    DEF_CLASS2(
+        INLINE_UID_FROM_FUID(Steinberg::FUID(
+            kuseu::vst3::kProcessorUid[0], kuseu::vst3::kProcessorUid[1],
+            kuseu::vst3::kProcessorUid[2], kuseu::vst3::kProcessorUid[3])),
+        PClassInfo::kManyInstances,
+        kVstAudioEffectClass,
+        stringPluginName,
+        Steinberg::Vst::kDistributable,
+        Steinberg::Vst::PlugType::kInstrumentSynth,
+        "0.1.0",
+        kVstVersionString,
+        kuseu::vst3::KuSeuProcessor::createInstance)
+
+    DEF_CLASS2(
+        INLINE_UID_FROM_FUID(Steinberg::FUID(
+            kuseu::vst3::kControllerUid[0], kuseu::vst3::kControllerUid[1],
+            kuseu::vst3::kControllerUid[2], kuseu::vst3::kControllerUid[3])),
+        PClassInfo::kManyInstances,
+        kVstComponentControllerClass,
+        stringPluginName " Controller",
+        0,
+        "",
+        "0.1.0",
+        kVstVersionString,
+        kuseu::vst3::KuSeuController::createInstance)
+
+END_FACTORY

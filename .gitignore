@@ -1,0 +1,22 @@
+# Directories
+build/
+ref/
+.cache/
+
+# macOS / IDEs
+.DS_Store
+*.xcworkspace
+*.xcodeproj
+.vscode/
+.idea/
+compile_commands.json
+
+# Compiled binaries & artifacts
+*.o
+*.a
+*.dylib
+*.vst3
+*.mlmodelc
+
+__pycache__/
+*.pyc
