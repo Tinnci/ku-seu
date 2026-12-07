@@ -97,6 +97,14 @@ int main(int argc, char** argv) {
     if (cmd == "status") {
         return http_call(port, "GET", "/v1/status", "");
     }
+    if (cmd == "singers" && argi < argc) {
+        std::string sub = argv[argi++];
+        if (sub == "list") return http_call(port, "GET", "/v1/singers", "");
+        if (sub == "load" && argi < argc) {
+            return http_call(port, "POST", "/v1/singers/load",
+                             "{\"path\":\"" + json_esc(argv[argi++]) + "\"}");
+        }
+    }
     if (cmd == "notes" && argi < argc) {
         std::string sub = argv[argi++];
         if (sub == "list") {

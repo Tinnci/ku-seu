@@ -71,6 +71,7 @@ enum class ExprLane { Tension = 0, Breathiness = 1, Dynamics = 2, Gender = 3 };
 struct VocalNote {
     kuseu::diffsinger::UstxNote raw;
     std::vector<std::string> phonemes;
+    std::vector<float> phoneme_ratios;
     float vibrato_depth = 0.28f; // semitones
     float pitch_offset = 0.0f;   // user sculpted pitch bend (semitones)
 };
@@ -104,6 +105,7 @@ constexpr int kMaxBeats = 380;
     int _selectedNote;
     bool _draggingLane;
     bool _draggingPitch;
+    int _draggingPhonemeSep; // -1 none, >=0 separator index between phoneme[sep] and phoneme[sep+1]
     int _draggingMacro; // -1 none, 0..3 macros
 
     // 4 paintable expression lanes (0..1 per quarter-beat)
@@ -145,6 +147,7 @@ constexpr int kMaxBeats = 380;
         _selectedNote = 0;
         _draggingLane = false;
         _draggingPitch = false;
+        _draggingPhonemeSep = -1;
         _draggingMacro = -1;
         _editingNoteIdx = -1;
         _editingPhonemes = false;
@@ -233,7 +236,10 @@ constexpr int kMaxBeats = 380;
                     for (const auto& n : proj.notes) {
                         VocalNote vn;
                         vn.raw = n;
-                        for (const auto& ph : n.phonemes) vn.phonemes.push_back(ph.symbol);
+                        for (const auto& ph : n.phonemes) {
+                            vn.phonemes.push_back(ph.symbol);
+                            vn.phoneme_ratios.push_back(ph.duration_ratio);
+                        }
                         vn.vibrato_depth = n.vibrato_depth;
                         vn.pitch_offset = n.pitch_offset;
                         s->_notes.push_back(std::move(vn));
@@ -459,6 +465,22 @@ constexpr int kMaxBeats = 380;
             float by = gridTop + static_cast<float>(_maxMidi - n.raw.midi_note) * rowH;
             if (pt.x >= bx && pt.x <= bx + bw && pt.y >= by && pt.y <= by + rowH) {
                 _selectedNote = i;
+                // Check if user clicked on the bottom 7px phoneme strip to drag a phoneme boundary
+                if (pt.y >= by + rowH - 7.0f && n.phonemes.size() >= 2) {
+                    if (_notes[i].phoneme_ratios.size() != n.phonemes.size()) {
+                        _notes[i].phoneme_ratios.assign(n.phonemes.size(), 1.0f / static_cast<float>(n.phonemes.size()));
+                    }
+                    float relX = (static_cast<float>(pt.x) - bx) / bw;
+                    float acc = 0.0f;
+                    for (size_t s = 0; s + 1 < _notes[i].phoneme_ratios.size(); ++s) {
+                        acc += _notes[i].phoneme_ratios[s];
+                        if (std::fabs(relX - acc) < 0.14f) {
+                            _draggingPhonemeSep = static_cast<int>(s);
+                            [self renderFrame];
+                            return;
+                        }
+                    }
+                }
                 if (event.clickCount >= 2 || _tool == ToolMode::LyricEdit) {
                     bool phMode = (event.modifierFlags & NSEventModifierFlagShift) != 0;
                     [self beginInlineEdit:i rect:NSMakeRect(bx, by, std::max(96.0f, bw), std::max(22.0f, rowH)) phonemeMode:phMode];
@@ -484,6 +506,18 @@ constexpr int kMaxBeats = 380;
     } else if (_draggingLane) {
         [self paintExprLaneAt:pt];
         [self renderFrame];
+    } else if (_draggingPhonemeSep >= 0 && _selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
+        auto& ratios = _notes[_selectedNote].phoneme_ratios;
+        const size_t s = static_cast<size_t>(_draggingPhonemeSep);
+        if (s + 1 < ratios.size()) {
+            float bw = std::max(20.0f, (static_cast<float>(_notes[_selectedNote].raw.duration_ticks) / 480.0f) * _pxPerBeat);
+            float delta = static_cast<float>(event.deltaX) / bw;
+            float pairSum = ratios[s] + ratios[s + 1];
+            float nextA = std::clamp(ratios[s] + delta, 0.06f, pairSum - 0.06f);
+            ratios[s] = nextA;
+            ratios[s + 1] = pairSum - nextA;
+            [self renderFrame];
+        }
     } else if (_draggingPitch && _selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
         _notes[_selectedNote].pitch_offset = std::clamp(
             _notes[_selectedNote].pitch_offset - static_cast<float>(event.deltaY) * 0.04f, -2.0f, 2.0f);
@@ -493,8 +527,21 @@ constexpr int kMaxBeats = 380;
 
 - (void)mouseUp:(NSEvent*)event {
     (void)event;
+    if (_draggingPhonemeSep >= 0 && _selectedNote >= 0 && _session &&
+        static_cast<size_t>(_selectedNote) < _notes.size()) {
+        const auto& r = _notes[_selectedNote].phoneme_ratios;
+        std::string arr;
+        for (size_t i = 0; i < r.size(); ++i) {
+            if (i > 0) arr += ",";
+            arr += std::to_string(r[i]);
+        }
+        _session->handle_http_request("POST", "/v1/phonemes/timing",
+            "{\"id\":" + std::to_string(_selectedNote) + ",\"ratios\":[" + arr + "]}");
+        _statusBanner = "Phoneme timing updated";
+    }
     _draggingLane = false;
     _draggingPitch = false;
+    _draggingPhonemeSep = -1;
     _draggingMacro = -1;
 }
 
@@ -636,13 +683,18 @@ constexpr int kMaxBeats = 380;
             // Top glossy accent
             push_rect(cx, y, cw, 2.0f, sel ? 0.75f : 0.42f, 0.92f, 1.0f, 1.0f);
 
-            // Phoneme color strip along the bottom of the note (consonant=teal, vowel=amber)
+            // Phoneme color strip along the bottom of the note (proportional to duration_ratio!)
             if (!vn.phonemes.empty()) {
-                float pw = cw / static_cast<float>(vn.phonemes.size());
+                float curX = cx;
                 for (size_t p = 0; p < vn.phonemes.size(); ++p) {
+                    float frac = (vn.phoneme_ratios.size() == vn.phonemes.size())
+                                     ? vn.phoneme_ratios[p]
+                                     : (1.0f / static_cast<float>(vn.phonemes.size()));
+                    float pw = cw * frac;
                     bool vow = is_vowel_phoneme(vn.phonemes[p]);
-                    push_rect(cx + p * pw + 0.5f, y + h - 4.0f, std::max(2.0f, pw - 1.5f), 3.5f,
-                              vow ? 0.98f : 0.24f, vow ? 0.72f : 0.86f, vow ? 0.24f : 0.78f, 0.95f);
+                    push_rect(curX + 0.5f, y + h - 4.5f, std::max(2.0f, pw - 1.5f), 4.0f,
+                              vow ? 0.98f : 0.24f, vow ? 0.72f : 0.86f, vow ? 0.24f : 0.78f, 0.96f);
+                    curX += pw;
                 }
             }
         }

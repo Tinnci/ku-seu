@@ -1,6 +1,7 @@
 #include "kuseu_processor.hpp"
 
 #include "kuseu/ane/ane_runtime.hpp"
+#include "base/source/fstreamer.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
@@ -157,6 +158,90 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
     }
 
     data.outputs[0].silenceFlags = 0;
+    return kResultOk;
+}
+
+tresult PLUGIN_API KuSeuProcessor::getState(IBStream* state) {
+    if (!state) return kResultFalse;
+    IBStreamer streamer(state, kLittleEndian);
+    streamer.writeInt32(1); // state version 1
+    streamer.writeFloat(gain_);
+    streamer.writeFloat(expression_);
+    streamer.writeFloat(breathiness_);
+    streamer.writeFloat(tension_);
+    streamer.writeFloat(pitch_shift_);
+    streamer.writeInt32(diffusion_steps_);
+
+    if (session_) {
+        std::lock_guard<std::mutex> lk(session_->mutex());
+        const auto& proj = session_->project_locked();
+        streamer.writeDouble(proj.bpm);
+        streamer.writeInt32(static_cast<int32>(proj.notes.size()));
+        for (const auto& n : proj.notes) {
+            streamer.writeInt64(n.position_ticks);
+            streamer.writeInt64(n.duration_ticks);
+            streamer.writeInt32(n.midi_note);
+            streamer.writeFloat(n.pitch_offset);
+            streamer.writeFloat(n.tension);
+            streamer.writeFloat(n.breathiness);
+            streamer.writeInt32(n.has_phoneme_override ? 1 : 0);
+            streamer.writeStr8(n.lyric.c_str());
+            streamer.writeInt32(static_cast<int32>(n.phonemes.size()));
+            for (const auto& ph : n.phonemes) {
+                streamer.writeStr8(ph.symbol.c_str());
+                streamer.writeFloat(ph.duration_ratio);
+            }
+        }
+    }
+    return kResultOk;
+}
+
+tresult PLUGIN_API KuSeuProcessor::setState(IBStream* state) {
+    if (!state) return kResultFalse;
+    IBStreamer streamer(state, kLittleEndian);
+    int32 ver = 0;
+    if (!streamer.readInt32(ver) || ver != 1) return kResultFalse;
+    streamer.readFloat(gain_);
+    streamer.readFloat(expression_);
+    streamer.readFloat(breathiness_);
+    streamer.readFloat(tension_);
+    streamer.readFloat(pitch_shift_);
+    streamer.readInt32(diffusion_steps_);
+
+    if (session_) {
+        double bpm = 135.0;
+        int32 n_notes = 0;
+        if (streamer.readDouble(bpm) && streamer.readInt32(n_notes) && n_notes >= 0 && n_notes < 10000) {
+            std::lock_guard<std::mutex> lk(session_->mutex());
+            auto& proj = session_->project_locked();
+            proj.bpm = bpm;
+            proj.notes.clear();
+            proj.notes.reserve(static_cast<size_t>(n_notes));
+            for (int32 i = 0; i < n_notes; ++i) {
+                diffsinger::UstxNote n{};
+                n.id = i;
+                int32 ov = 0, n_ph = 0;
+                streamer.readInt64(n.position_ticks);
+                streamer.readInt64(n.duration_ticks);
+                streamer.readInt32(n.midi_note);
+                streamer.readFloat(n.pitch_offset);
+                streamer.readFloat(n.tension);
+                streamer.readFloat(n.breathiness);
+                streamer.readInt32(ov);
+                n.has_phoneme_override = (ov != 0);
+                if (char* lyr = streamer.readStr8()) { n.lyric = lyr; delete[] lyr; }
+                streamer.readInt32(n_ph);
+                for (int32 p = 0; p < n_ph && p < 32; ++p) {
+                    diffsinger::PhonemeSlot slot{};
+                    if (char* sym = streamer.readStr8()) { slot.symbol = sym; delete[] sym; }
+                    streamer.readFloat(slot.duration_ratio);
+                    slot.is_vowel = diffsinger::DictionaryPhonemizer::is_vowel(slot.symbol);
+                    n.phonemes.push_back(std::move(slot));
+                }
+                proj.notes.push_back(std::move(n));
+            }
+        }
+    }
     return kResultOk;
 }
 

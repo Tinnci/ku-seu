@@ -133,6 +133,7 @@ std::string VocalSession::handle_http_request(const std::string& method,
     if (method == "GET" && route == "/v1/status") {
         std::ostringstream ss;
         ss << "{\"ok\":true,\"engine\":\"ku-seu\",\"ane_ready\":" << (engine_.is_loaded() ? "true" : "false")
+           << ",\"ane_acoustic\":" << (engine_.has_ane_acoustic() ? "true" : "false")
            << ",\"singer\":\"" << json_escape(engine_.voicebank().name) << "\""
            << ",\"project\":\"" << json_escape(project_.name) << "\""
            << ",\"bpm\":" << project_.bpm
@@ -140,8 +141,13 @@ std::string VocalSession::handle_http_request(const std::string& method,
            << ",\"vocab_size\":" << engine_.phonemizer().vocab_size()
            << ",\"revision\":" << revision_.load()
            << ",\"last_render\":{\"total_ms\":" << last_stats_.total_ms
+           << ",\"frontend_ms\":" << last_stats_.frontend_ms
            << ",\"acoustic_ms\":" << last_stats_.acoustic_ms
            << ",\"ane_vocoder_ms\":" << last_stats_.ane_vocoder_ms
+           << ",\"used_ane_acoustic\":" << (last_stats_.used_ane_acoustic ? "true" : "false")
+           << ",\"predictors\":{\"dur\":" << (last_stats_.has_dur_predictor ? "true" : "false")
+           << ",\"pitch\":" << (last_stats_.has_pitch_predictor ? "true" : "false")
+           << ",\"variance\":" << (last_stats_.has_variance_predictor ? "true" : "false") << "}"
            << ",\"samples\":" << last_stats_.num_samples << "}"
            << ",\"languages\":[";
         auto langs = engine_.phonemizer().supported_languages();
@@ -151,6 +157,44 @@ std::string VocalSession::handle_http_request(const std::string& method,
         }
         ss << "]}";
         return ss.str();
+    }
+
+    if (method == "GET" && route == "/v1/singers") {
+        namespace fs = std::filesystem;
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"singers\":[";
+        if (const char* home = std::getenv("HOME")) {
+            fs::path sdir = fs::path(home) / "Library/OpenUtau/Singers";
+            bool first = true;
+            if (fs::exists(sdir)) {
+                for (const auto& entry : fs::directory_iterator(sdir)) {
+                    if (!entry.is_directory()) continue;
+                    auto vb = diffsinger::load_voicebank(entry.path());
+                    if (!vb) continue;
+                    if (!first) ss << ",";
+                    first = false;
+                    ss << "{\"name\":\"" << json_escape(vb->name)
+                       << "\",\"path\":\"" << json_escape(entry.path().string())
+                       << "\",\"hidden_size\":" << vb->hidden_size
+                       << ",\"languages\":" << vb->dictionaries.size() << "}";
+                }
+            }
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    if (method == "POST" && route == "/v1/singers/load") {
+        std::string spath = json_get_string(body, "path");
+        namespace fs = std::filesystem;
+        const char* home = std::getenv("HOME");
+        fs::path voc_dir = home ? (fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t32") : fs::path{};
+        if (!engine_.load(spath, voc_dir)) {
+            return "{\"ok\":false,\"error\":\"failed to load singer\"}";
+        }
+        engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"singer\":\"") + json_escape(engine_.voicebank().name) + "\"}";
     }
 
     if (method == "GET" && route == "/v1/notes") {
@@ -321,6 +365,8 @@ std::string VocalSession::handle_http_request(const std::string& method,
            << ",\"samples\":" << stats.num_samples
            << ",\"frames\":" << stats.num_frames
            << ",\"phonemes\":" << stats.num_phonemes
+           << ",\"used_ane_acoustic\":" << (stats.used_ane_acoustic ? "true" : "false")
+           << ",\"frontend_ms\":" << stats.frontend_ms
            << ",\"acoustic_ms\":" << stats.acoustic_ms
            << ",\"nsf_ms\":" << stats.nsf_ms
            << ",\"ane_vocoder_ms\":" << stats.ane_vocoder_ms

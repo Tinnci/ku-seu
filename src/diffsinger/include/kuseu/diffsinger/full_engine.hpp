@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kuseu/diffsinger/ane_acoustic.hpp"
 #include "kuseu/diffsinger/ane_vocoder.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
 #include "kuseu/diffsinger/voicebank.hpp"
@@ -21,10 +22,13 @@ struct GlobalSynthParams {
     float gender_offset = 0.0f;
     float velocity_scale = 1.0f;
     float pitch_shift_semitones = 0.0f;
+    bool use_ane_acoustic = true;      // P2-A: use 7.09 TFLOPS ANE LynxNet2 diffusion!
+    bool use_neural_predictors = true; // P2-B: use dsdur/dspitch/dsvariance when present
 };
 
 struct FullSynthStats {
     double phonemize_ms = 0.0;
+    double frontend_ms = 0.0;
     double acoustic_ms = 0.0;
     double nsf_ms = 0.0;
     double ane_vocoder_ms = 0.0;
@@ -32,10 +36,15 @@ struct FullSynthStats {
     int num_frames = 0;
     int num_samples = 0;
     int num_phonemes = 0;
+    bool used_ane_acoustic = false;
+    bool has_dur_predictor = false;
+    bool has_pitch_predictor = false;
+    bool has_variance_predictor = false;
 };
 
 // Full OpenUtau-parity in-process C++20 DiffSinger Synthesizer:
-// Multilingual Phonemizer (+ overrides & timing) -> Acoustic Diffusion (ORT C++)
+// Multilingual Phonemizer (+ overrides & timing) -> Optional dsdur/dspitch/dsvariance
+// -> Acoustic Frontend + Apple M6 ANE 20-step LynxNet2 Diffusion (7.09 TFLOPS)
 // -> Accelerate NSF Harmonic Source -> Apple M6 ANE Overlap-Add Vocoder (131x RT).
 class FullDiffSingerEngine {
 public:
@@ -45,9 +54,11 @@ public:
     FullDiffSingerEngine& operator=(const FullDiffSingerEngine&) = delete;
 
     bool load(const std::filesystem::path& voicebank_dir,
-              const std::filesystem::path& compiled_ane_vocoder_dir);
+              const std::filesystem::path& compiled_ane_vocoder_dir,
+              const std::filesystem::path& compiled_ane_acoustic_dir = {});
 
     bool is_loaded() const noexcept;
+    bool has_ane_acoustic() const noexcept { return ane_acoustic_.is_loaded(); }
 
     const VoicebankConfig& voicebank() const noexcept { return vb_; }
     const DictionaryPhonemizer& phonemizer() const noexcept { return phonemizer_; }
@@ -65,6 +76,7 @@ private:
     std::unique_ptr<OrtImpl> ort_;
     VoicebankConfig vb_{};
     DictionaryPhonemizer phonemizer_;
+    AneAcousticEngine ane_acoustic_;
     AneVocoder ane_vocoder_;
     std::vector<float> spk_embed_;
 };
