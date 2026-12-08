@@ -406,6 +406,50 @@ static int run_portable_unit_tests() {
         std::printf("[PASS] U13. Structured Logger (RT-Safe SPSC 0 drops, JSONL rotation, TraceSpan & /v1/logs API)\n");
     }
 
+    // U14. Multi-Phrase Progressive Merge, Anti-Silence Gate & Non-Destructive Partial Edit
+    {
+        kuseu::dsp::LockFreePhraseTimeline tl;
+        auto make_phrase = [](double start_sec, double dur_sec, float amp, float freq_hz) {
+            auto p = std::make_shared<kuseu::dsp::RenderedPhrase>();
+            p->sample_rate = 44100;
+            p->start_sec = start_sec;
+            p->start_sample = static_cast<int64_t>(std::llround(start_sec * 44100.0));
+            const size_t n = static_cast<size_t>(std::llround(dur_sec * 44100.0));
+            p->mono_pcm.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                p->mono_pcm[i] = amp * std::sin(2.0f * 3.14159265f * freq_hz * static_cast<float>(i) / 44100.0f);
+            }
+            return p;
+        };
+
+        // Progressively merge 5 sequential phrases across a 14-second timeline
+        const double starts[5] = {0.0, 3.0, 6.0, 9.0, 12.0};
+        for (int i = 0; i < 5; ++i) {
+            tl.merge_phrase(make_phrase(starts[i], 2.0, 0.4f, 220.0f + 55.0f * i));
+            KUSEU_CHECK(tl.phrase_count() == static_cast<size_t>(i + 1), "progressive phrase count grows monotonically");
+        }
+
+        // Anti-Silence Gate: every phrase [0..4] must produce RMS > -20 dBFS at its midpoint
+        auto measure_rms_db = [&](double t_sec) {
+            std::vector<float> l(1024, 0.0f), r(1024, 0.0f);
+            tl.mix_into_seconds(t_sec, 48000.0, l.data(), r.data(), 1024, 1.0f);
+            double sq = 0.0;
+            for (float x : l) sq += static_cast<double>(x) * x;
+            double rms = std::sqrt(sq / l.size());
+            return (rms > 1e-9) ? 20.0 * std::log10(rms) : -120.0;
+        };
+        for (int i = 0; i < 5; ++i) {
+            KUSEU_CHECK(measure_rms_db(starts[i] + 0.5) > -20.0, "anti-silence gate: phrase has audible RMS");
+        }
+
+        // Non-Destructive Partial Edit: replace only phrase #2 (6.0s..8.0s) with louder 0.8 amp
+        tl.merge_phrase(make_phrase(6.0, 2.0, 0.8f, 440.0f));
+        KUSEU_CHECK(tl.phrase_count() == 5, "partial re-render preserves all 4 other phrases");
+        KUSEU_CHECK(measure_rms_db(6.5) > measure_rms_db(0.5) + 4.5, "edited phrase updated in-place");
+        KUSEU_CHECK(measure_rms_db(12.5) > -20.0, "subsequent phrases still audible after partial edit");
+        std::printf("[PASS] U14. Multi-Phrase Merge & Anti-Silence Gate (5/5 phrases audible, non-destructive partial edit OK)\n");
+    }
+
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");
     return 0;
 }
