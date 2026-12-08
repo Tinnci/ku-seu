@@ -22,6 +22,9 @@ public:
     Steinberg::tresult PLUGIN_API onSize(Steinberg::ViewRect* newSize) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API canResize() SMTG_OVERRIDE { return Steinberg::kResultTrue; }
 
+    // Captures a pixel-accurate Retina PNG screenshot of the live Metal + CoreAnimation view.
+    bool save_screenshot(const char* png_path);
+
 private:
     Steinberg::Vst::EditController* controller_ = nullptr;
     void* ns_view_ = nullptr; // retained KuSeuVocalStudioView*

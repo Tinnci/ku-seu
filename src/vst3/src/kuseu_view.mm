@@ -124,10 +124,12 @@ constexpr int kMaxBeats = 380;
     std::shared_ptr<kuseu::agent::VocalSession> _session;
     uint64_t _lastSeenRev;
     NSTimer* _syncTimer;
+    std::vector<Vertex2D> _lastVerts;
 }
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl;
 - (void)syncMetalDrawableSize;
 - (void)renderFrame;
+- (BOOL)saveScreenshotToPath:(NSString*)path;
 @end
 
 @implementation KuSeuVocalStudioView
@@ -224,6 +226,8 @@ constexpr int kMaxBeats = 380;
                 desc.colorAttachments[0].blendingEnabled = YES;
                 desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
                 desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 _pipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
                 if (!_pipeline) {
                     std::fprintf(stderr, "[kuseu::ui] Pipeline error: %s\n",
@@ -826,6 +830,7 @@ constexpr int kMaxBeats = 380;
     push_rect(0, H - footerH, W, footerH, 0.05f, 0.06f, 0.085f, 1.0f);
 
     // 8. Submit Metal Draw Call
+    _lastVerts = verts;
     [self syncMetalDrawableSize];
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
     if (!drawable) {
@@ -961,13 +966,88 @@ constexpr int kMaxBeats = 380;
             if (p > 0) phs += " · ";
             phs += sn.phonemes[p];
         }
-        footerMsg = [NSString stringWithFormat:@"Note #%d  \"%s\"  (%s)  |  Phonemes: [%s]  |  Pitch Bend: %+.2f st  |  Double-click lyric to edit",
-                     _selectedNote + 1, sn.raw.lyric.c_str(), midi_name(sn.raw.midi_note).c_str(),
-                     phs.c_str(), sn.pitch_offset];
+        footerMsg = [NSString stringWithFormat:@"Note #%d  \"%@\"  (%@)  |  Phonemes: [%@]  |  Pitch Bend: %+.2f st  |  Double-click lyric to edit",
+                     _selectedNote + 1,
+                     [NSString stringWithUTF8String:sn.raw.lyric.c_str()],
+                     [NSString stringWithUTF8String:midi_name(sn.raw.midi_note).c_str()],
+                     [NSString stringWithUTF8String:phs.c_str()],
+                     sn.pitch_offset];
     }
     add_txt(footerMsg, CGRectMake(12, H - footerH + 6, W - 24, 15), 10, [NSColor colorWithWhite:0.72 alpha:1.0], NO);
 
     [CATransaction commit];
+}
+
+- (BOOL)saveScreenshotToPath:(NSString*)path {
+    if (!_device || !_queue || !_pipeline || !_metalLayer) return NO;
+    [self syncMetalDrawableSize];
+    [self renderFrame];
+
+    const NSUInteger pw = static_cast<NSUInteger>(_metalLayer.drawableSize.width);
+    const NSUInteger ph = static_cast<NSUInteger>(_metalLayer.drawableSize.height);
+    const CGFloat scale = _metalLayer.contentsScale > 0 ? _metalLayer.contentsScale : 2.0;
+    if (pw < 10 || ph < 10) return NO;
+
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:pw
+                                                                                 height:ph
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:td];
+    if (!tex) return NO;
+
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.07, 0.08, 0.11, 1.0);
+
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:_pipeline];
+    if (!_lastVerts.empty()) {
+        id<MTLBuffer> vb = [_device newBufferWithBytes:_lastVerts.data()
+                                                length:_lastVerts.size() * sizeof(Vertex2D)
+                                               options:MTLResourceStorageModeShared];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_lastVerts.size()];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    std::vector<uint8_t> pixels(pw * ph * 4);
+    [tex getBytes:pixels.data() bytesPerRow:pw * 4 fromRegion:MTLRegionMake2D(0, 0, pw, ph) mipmapLevel:0];
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        pixels.data(), pw, ph, 8, pw * 4, cs,
+        static_cast<uint32_t>(kCGBitmapByteOrder32Little) |
+        static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst));
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+
+    // Composite CoreAnimation CATextLayer sublayers in top-down coordinates
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, 0, static_cast<CGFloat>(ph));
+    CGContextScaleCTM(ctx, scale, -scale);
+    for (CALayer* sub in _metalLayer.sublayers) {
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, sub.frame.origin.x, sub.frame.origin.y);
+        [sub renderInContext:ctx];
+        CGContextRestoreGState(ctx);
+    }
+    CGContextRestoreGState(ctx);
+
+    CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!cgImg) return NO;
+
+    NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+    CGImageRelease(cgImg);
+    NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return [png writeToFile:path atomically:YES];
 }
 
 @end
@@ -1024,6 +1104,12 @@ tresult PLUGIN_API KuSeuMetalView::onSize(ViewRect* newSize) {
         [view setFrame:NSMakeRect(0, 0, newSize->getWidth(), newSize->getHeight())];
     }
     return CPluginView::onSize(newSize);
+}
+
+bool KuSeuMetalView::save_screenshot(const char* png_path) {
+    if (!ns_view_ || !png_path) return false;
+    KuSeuVocalStudioView* view = (__bridge KuSeuVocalStudioView*)ns_view_;
+    return [view saveScreenshotToPath:[NSString stringWithUTF8String:png_path]] == YES;
 }
 
 } // namespace kuseu::vst3

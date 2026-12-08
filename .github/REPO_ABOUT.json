@@ -1,0 +1,18 @@
+{
+  "description": "Apple Neural Engine (ANE) accelerated native VST3 DiffSinger vocal synthesizer with Metal Vocal Studio UI, OpenUtau parity, and agentic CLI/HTTP control.",
+  "homepage": "",
+  "topics": [
+    "apple-neural-engine",
+    "ane",
+    "apple-silicon",
+    "diffsinger",
+    "openutau",
+    "vocal-synthesis",
+    "vst3",
+    "metal",
+    "cpp20",
+    "audio-plugin",
+    "ableton-live",
+    "agentic-audio"
+  ]
+}

@@ -9,27 +9,33 @@
 #include <thread>
 
 int main(int argc, const char** argv) {
-    (void)argc; (void)argv;
+    const char* screenshot_path = nullptr;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--screenshot") == 0) {
+            screenshot_path = argv[i + 1];
+        }
+    }
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:screenshot_path ? NSApplicationActivationPolicyAccessory
+                                                   : NSApplicationActivationPolicyRegular];
 
         auto session = kuseu::agent::global_session();
         kuseu::agent::AgentHttpServer server(session, 59990);
-        server.start();
+        if (!screenshot_path) {
+            server.start();
+            std::thread([session]() {
+                if (const char* home = std::getenv("HOME")) {
+                    namespace fs = std::filesystem;
+                    session->init(
+                        fs::path(home) / "Library/OpenUtau/Singers/Chiaki",
+                        fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t32",
+                        fs::path(home) / "Composer/resources/OurTime_OpenUtau.ustx");
+                }
+            }).detach();
+        }
 
-        // Background init of Chiaki + ANE Vocoder + OurTime.ustx so UI opens instantly
-        std::thread([session]() {
-            if (const char* home = std::getenv("HOME")) {
-                namespace fs = std::filesystem;
-                session->init(
-                    fs::path(home) / "Library/OpenUtau/Singers/Chiaki",
-                    fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t32",
-                    fs::path(home) / "Composer/resources/OurTime_OpenUtau.ustx");
-            }
-        }).detach();
-
-        NSRect frame = NSMakeRect(120, 120, 1040, 640);
+        NSRect frame = NSMakeRect(120, 120, 1020, 620);
         NSWindow* win = [[NSWindow alloc]
             initWithContentRect:frame
                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -40,6 +46,13 @@ int main(int argc, const char** argv) {
 
         auto* view = new kuseu::vst3::KuSeuMetalView(nullptr);
         view->attached((__bridge void*)win.contentView, Steinberg::kPlatformTypeNSView);
+
+        if (screenshot_path) {
+            bool ok = view->save_screenshot(screenshot_path);
+            view->removed();
+            view->release();
+            return ok ? 0 : 1;
+        }
 
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
