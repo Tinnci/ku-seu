@@ -4,6 +4,7 @@
 #include "kuseu/diffsinger/ane_vocoder.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
 #include "kuseu/diffsinger/voicebank.hpp"
+#include "kuseu/dsp/broadcast_loudness.hpp"
 #include "kuseu/dsp/phrase_buffer.hpp"
 
 #include <filesystem>
@@ -35,6 +36,7 @@ struct GlobalSynthParams {
     std::string voice_color_a;
     std::string voice_color_b;
     float voice_color_mix = 0.0f;      // [0..1] 0=color_a, 1=color_b
+    dsp::LoudnessStandard loudness_standard = dsp::LoudnessStandard::VocalStem;
     bool use_ane_acoustic = true;      // P2-A: use 7.09 TFLOPS ANE LynxNet2 diffusion/flow
     bool use_neural_predictors = true; // P2-B: use dsdur/dspitch/dsvariance when present
 };
@@ -53,6 +55,7 @@ struct FullSynthStats {
     bool has_dur_predictor = false;
     bool has_pitch_predictor = false;
     bool has_variance_predictor = false;
+    dsp::AudioQualityReport audio_quality{};
 };
 
 // Full OpenUtau-parity in-process C++20 DiffSinger Synthesizer:

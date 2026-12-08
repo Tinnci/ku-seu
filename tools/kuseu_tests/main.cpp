@@ -4,6 +4,7 @@
 #include "kuseu/diffsinger/hifisampler.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
 #include "kuseu/diffsinger/vocal_import.hpp"
+#include "kuseu/dsp/broadcast_loudness.hpp"
 #include "kuseu/dsp/midi_writer.hpp"
 #include "kuseu/dsp/nsf_source.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
@@ -230,6 +231,41 @@ static int run_portable_unit_tests() {
         std::error_code ec;
         fs::remove(tmp_vox, ec);
         std::printf("[PASS] U8. Dry Vocal YIN Transcription (A4+C5), 5s Timbre Clone & Growl/Falsetto Presets\n");
+    }
+
+    // U9. Broadcast Loudness (ITU-R BS.1770-4 / EBU R128 / GY/T 262-2012) & Audio Quality Gate
+    {
+        // 1. ITU-R BS.1770-4 calibration vector: 1 kHz sine with RMS = -20.0 dBFS (peak = 0.1 * sqrt(2))
+        //    must measure -20.00 LUFS +/- 0.15 LU at both 44.1 kHz and 48 kHz!
+        for (int sr : {44100, 48000}) {
+            std::vector<float> cal(static_cast<size_t>(sr) * 2, 0.0f);
+            const double amp = std::pow(10.0, -20.0 / 20.0) * std::sqrt(2.0);
+            for (size_t i = 0; i < cal.size(); ++i) {
+                cal[i] = static_cast<float>(amp * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * static_cast<double>(i) / sr));
+            }
+            auto r = kuseu::dsp::analyze_broadcast_audio(cal.data(), cal.size(), sr, kuseu::dsp::LoudnessStandard::Off);
+            KUSEU_CHECK(std::fabs(r.integrated_lufs - (-20.0)) < 0.15, "BS.1770-4 1kHz -20dBFS calibration within +/-0.15 LU");
+            KUSEU_CHECK(r.nan_count == 0 && std::fabs(r.dc_offset) < 1e-3, "calibration zero NaN & DC");
+        }
+
+        // 2. EBU R128 (-23.0 LUFS, <= -1.0 dBTP) normalization + DC removal + NaN sanitization
+        std::vector<float> raw(44100 * 2, 0.0f);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = 0.08f + 0.65f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 44100.0f);
+        }
+        raw[100] = std::numeric_limits<float>::quiet_NaN();
+        auto r128 = kuseu::dsp::normalize_and_limit_broadcast(raw, 44100, kuseu::dsp::LoudnessStandard::EbuR128);
+        KUSEU_CHECK(r128.compliant && r128.nan_count == 0 && std::fabs(r128.dc_offset) < 1e-3, "EBU R128 clean & compliant");
+        KUSEU_CHECK(std::fabs(r128.integrated_lufs - (-23.0)) <= 0.5, "EBU R128 integrated == -23.0 +/- 0.5 LUFS");
+        KUSEU_CHECK(r128.true_peak_dbtp <= -1.0 + 0.05, "EBU R128 True Peak <= -1.0 dBTP");
+
+        // 3. China GY/T 262-2012 (-24.0 LKFS, <= -2.0 dBTP) compliance
+        auto gyt = kuseu::dsp::normalize_and_limit_broadcast(raw, 44100, kuseu::dsp::LoudnessStandard::Gyt262);
+        KUSEU_CHECK(gyt.compliant && std::fabs(gyt.integrated_lufs - (-24.0)) <= 0.5, "GY/T 262 == -24.0 LKFS");
+        KUSEU_CHECK(gyt.true_peak_dbtp <= -2.0 + 0.05, "GY/T 262 True Peak <= -2.0 dBTP");
+
+        std::printf("[PASS] U9. Broadcast Loudness Gate (BS.1770-4 cal, EBU R128 %.2f LUFS / %.2f dBTP, GY/T 262 %.2f LKFS / %.2f dBTP)\n",
+                    r128.integrated_lufs, r128.true_peak_dbtp, gyt.integrated_lufs, gyt.true_peak_dbtp);
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");

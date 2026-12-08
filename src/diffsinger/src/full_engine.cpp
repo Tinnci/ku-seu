@@ -412,6 +412,9 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     auto pcm = ane_vocoder_.synthesize(mel_rm.data(), f0_voc.data(), num_frames, &vstats);
     if (pcm.empty()) return nullptr;
 
+    // 4. ITU-R BS.1770-4 / EBU R128 / GY/T 262 broadcast loudness normalization & True-Peak soft limiter
+    const auto aq = dsp::normalize_and_limit_broadcast(pcm, vb_.sample_rate, params.loudness_standard);
+
     auto phrase = std::make_shared<dsp::RenderedPhrase>();
     const int64_t lead_samples = static_cast<int64_t>(lead_pad_frames) * vb_.hop_size;
     const int64_t start_sample = static_cast<int64_t>(std::llround(phrase_start_sec * vb_.sample_rate));
@@ -445,6 +448,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
         out_stats->has_pitch_predictor = (ort_ && ort_->pitch_sess != nullptr);
         out_stats->has_variance_predictor = (ort_ && ort_->variance_sess != nullptr);
 #endif
+        out_stats->audio_quality = aq;
     }
     return phrase;
 }

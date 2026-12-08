@@ -534,6 +534,10 @@ std::string VocalSession::handle_http_request(const std::string& method,
         if (body.find("\"formant_shift\"") != std::string::npos) {
             synth_params_.formant_shift_semitones = static_cast<float>(json_get_double(body, "formant_shift", 0.0));
         }
+        std::string lstd = json_get_string(body, "loudness_standard", "");
+        if (!lstd.empty()) {
+            synth_params_.loudness_standard = dsp::parse_loudness_standard(lstd);
+        }
 
         if (project_.notes.empty() || static_cast<size_t>(start_note) >= project_.notes.size()) {
             return "{\"ok\":false,\"error\":\"no notes in range\"}";
@@ -572,6 +576,12 @@ std::string VocalSession::handle_http_request(const std::string& method,
            << ",\"nsf_ms\":" << stats.nsf_ms
            << ",\"ane_vocoder_ms\":" << stats.ane_vocoder_ms
            << ",\"total_ms\":" << stats.total_ms
+           << ",\"loudness\":{\"standard\":\"" << dsp::loudness_spec(synth_params_.loudness_standard).name
+           << "\",\"integrated_lufs\":" << stats.audio_quality.integrated_lufs
+           << ",\"true_peak_dbtp\":" << stats.audio_quality.true_peak_dbtp
+           << ",\"lra_lu\":" << stats.audio_quality.lra_lu
+           << ",\"dc_offset\":" << stats.audio_quality.dc_offset
+           << ",\"compliant\":" << (stats.audio_quality.compliant ? "true" : "false") << "}"
            << ",\"wav_saved\":" << (wav_saved ? "true" : "false") << "}";
         return ss.str();
     }

@@ -1281,9 +1281,12 @@ struct StudioSnapshot {
         const float segW = 5.5f;
         const float segGap = 1.8f;
         auto draw_led_bar = [&](float yBar, float level) {
+            // Standard broadcast dBFS logarithmic mapping (-48 dBFS .. 0 dBFS across 12 LEDs)
+            const float dbfs = (level > 1e-5f) ? (20.0f * std::log10(level)) : -60.0f;
+            const float norm_db = std::clamp((dbfs + 48.0f) / 48.0f, 0.0f, 1.0f);
             for (int s = 0; s < kSegs; ++s) {
                 const float thresh = static_cast<float>(s + 1) / static_cast<float>(kSegs);
-                const bool lit = (level >= thresh - 0.05f);
+                const bool lit = (norm_db >= thresh - 0.04f);
                 const float sx = vuX + 6.0f + s * (segW + segGap);
                 float cr = (s >= 10) ? 0.96f : (s >= 7 ? 0.96f : 0.20f);
                 float cg = (s >= 10) ? 0.26f : (s >= 7 ? 0.72f : 0.88f);
