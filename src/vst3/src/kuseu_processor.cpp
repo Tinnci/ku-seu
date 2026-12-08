@@ -21,6 +21,7 @@ KuSeuProcessor::KuSeuProcessor() : session_(agent::global_session()) {
 }
 
 KuSeuProcessor::~KuSeuProcessor() {
+    stop_worker_.store(true, std::memory_order_release);
     if (agent_server_) agent_server_->stop();
     if (ane_worker_.joinable()) ane_worker_.join();
 }
@@ -56,12 +57,51 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
             }
             ane_ready_.store(true, std::memory_order_release);
         }
+
+        // Watch RT-safe atomic parameter changes from Ableton knobs -> 350ms debounced ANE re-render
+        uint64_t seen_gen = param_gen_.load(std::memory_order_acquire);
+        while (!stop_worker_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            uint64_t cur_gen = param_gen_.load(std::memory_order_acquire);
+            if (cur_gen == seen_gen) continue;
+            // Debounce 350ms while user is actively turning a knob in Ableton
+            int quiet_ms = 0;
+            while (!stop_worker_.load(std::memory_order_acquire) && quiet_ms < 350) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                uint64_t next_gen = param_gen_.load(std::memory_order_acquire);
+                if (next_gen != cur_gen) {
+                    cur_gen = next_gen;
+                    quiet_ms = 0;
+                } else {
+                    quiet_ms += 50;
+                }
+            }
+            if (stop_worker_.load(std::memory_order_acquire)) break;
+            seen_gen = cur_gen;
+            if (!ane_ready_.load(std::memory_order_acquire)) continue;
+
+            char body[320];
+            std::snprintf(body, sizeof(body),
+                          "{\"start_note\":0,\"count\":9999,\"steps\":%d,\"breathiness\":%.3f,\"tension\":%.3f,"
+                          "\"pitch_shift\":%.3f,\"growl\":%.3f,\"falsetto\":%.3f,\"voicing\":%.3f}",
+                          std::clamp(p_steps_.load(std::memory_order_relaxed), 2, 50),
+                          p_breath_.load(std::memory_order_relaxed),
+                          p_tension_.load(std::memory_order_relaxed),
+                          p_pitch_.load(std::memory_order_relaxed),
+                          p_growl_.load(std::memory_order_relaxed),
+                          p_falsetto_.load(std::memory_order_relaxed),
+                          p_voicing_.load(std::memory_order_relaxed));
+            KUSEU_LOG_KV(Info, "vst3", "param_autorender", "Ableton knob change -> ANE re-render", 0,
+                         "\"gen\":" + std::to_string(seen_gen));
+            session_->handle_http_request("POST", "/v1/render", body);
+        }
     });
 
     return kResultOk;
 }
 
 tresult PLUGIN_API KuSeuProcessor::terminate() {
+    stop_worker_.store(true, std::memory_order_release);
     if (agent_server_) agent_server_->stop();
     if (ane_worker_.joinable()) ane_worker_.join();
     return AudioEffect::terminate();
@@ -97,17 +137,49 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
                 int32 offset = 0;
                 int32 npts = q->getPointCount();
                 if (npts > 0 && q->getPoint(npts - 1, offset, val) == kResultTrue) {
+                    bool synth_changed = false;
                     switch (q->getParameterId()) {
                         case kParamGain:           gain_ = static_cast<float>(val); break;
                         case kParamExpression:     expression_ = static_cast<float>(val); break;
-                        case kParamBreathiness:    breathiness_ = static_cast<float>(val * 2.0 - 1.0); break;
-                        case kParamTension:        tension_ = static_cast<float>(val * 2.0 - 1.0); break;
-                        case kParamPitchShift:     pitch_shift_ = static_cast<float>(val * 24.0 - 12.0); break;
-                        case kParamDiffusionSteps: diffusion_steps_ = static_cast<int>(1 + val * 49.0); break;
-                        case kParamGrowl:          growl_ = static_cast<float>(val); break;
-                        case kParamFalsetto:       falsetto_ = static_cast<float>(val); break;
-                        case kParamVoicing:        voicing_ = static_cast<float>(val); break;
+                        case kParamBreathiness: {
+                            float nv = static_cast<float>(val * 2.0 - 1.0);
+                            if (std::fabs(nv - breathiness_) > 0.01f) { breathiness_ = nv; p_breath_.store(nv, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
+                        case kParamTension: {
+                            float nv = static_cast<float>(val * 2.0 - 1.0);
+                            if (std::fabs(nv - tension_) > 0.01f) { tension_ = nv; p_tension_.store(nv, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
+                        case kParamPitchShift: {
+                            float nv = static_cast<float>(val * 24.0 - 12.0);
+                            if (std::fabs(nv - pitch_shift_) > 0.05f) { pitch_shift_ = nv; p_pitch_.store(nv, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
+                        case kParamDiffusionSteps: {
+                            int ns = static_cast<int>(1 + val * 49.0);
+                            if (ns != diffusion_steps_) { diffusion_steps_ = ns; p_steps_.store(ns, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
+                        case kParamGrowl: {
+                            float nv = static_cast<float>(val);
+                            if (std::fabs(nv - growl_) > 0.01f) { growl_ = nv; p_growl_.store(nv, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
+                        case kParamFalsetto: {
+                            float nv = static_cast<float>(val);
+                            if (std::fabs(nv - falsetto_) > 0.01f) { falsetto_ = nv; p_falsetto_.store(nv, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
+                        case kParamVoicing: {
+                            float nv = static_cast<float>(val);
+                            if (std::fabs(nv - voicing_) > 0.01f) { voicing_ = nv; p_voicing_.store(nv, std::memory_order_relaxed); synth_changed = true; }
+                            break;
+                        }
                         default: break;
+                    }
+                    if (synth_changed) {
+                        param_gen_.fetch_add(1, std::memory_order_release);
                     }
                 }
             }

@@ -611,6 +611,15 @@ std::string VocalSession::handle_http_request(const std::string& method,
         if (body.find("\"voice_color_mix\"") != std::string::npos) {
             synth_params_.voice_color_mix = static_cast<float>(json_get_double(body, "voice_color_mix", 0.0));
         }
+        if (body.find("\"breathiness\"") != std::string::npos) {
+            synth_params_.breathiness_offset = static_cast<float>(json_get_double(body, "breathiness", 0.0));
+        }
+        if (body.find("\"tension\"") != std::string::npos) {
+            synth_params_.tension_offset = static_cast<float>(json_get_double(body, "tension", 0.0));
+        }
+        if (body.find("\"pitch_shift\"") != std::string::npos) {
+            synth_params_.pitch_shift_semitones = static_cast<float>(json_get_double(body, "pitch_shift", 0.0));
+        }
         if (body.find("\"growl\"") != std::string::npos) {
             synth_params_.growl_offset = static_cast<float>(json_get_double(body, "growl", 0.0));
         }

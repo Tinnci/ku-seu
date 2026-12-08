@@ -50,9 +50,18 @@ private:
     float active_vel_ = 0.0f;
     double phase_ = 0.0;
 
-    // Background ANE synthesis worker
+    // Background ANE synthesis worker + RT-safe atomic parameter-change bridge
     std::thread ane_worker_;
     std::atomic<bool> ane_ready_{false};
+    std::atomic<bool> stop_worker_{false};
+    std::atomic<uint64_t> param_gen_{0};
+    std::atomic<float> p_breath_{0.0f};
+    std::atomic<float> p_tension_{0.0f};
+    std::atomic<float> p_pitch_{0.0f};
+    std::atomic<int> p_steps_{20};
+    std::atomic<float> p_growl_{0.0f};
+    std::atomic<float> p_falsetto_{0.0f};
+    std::atomic<float> p_voicing_{1.0f};
 };
 
 } // namespace kuseu::vst3
