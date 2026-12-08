@@ -116,7 +116,10 @@ struct StudioSnapshot {
 
     // 7 paintable expression lanes (Tension, Breathiness, Dynamics, Gender, Growl, Falsetto, Voicing)
     std::vector<float> _exprCurves[kNumExprLanes];
-    int _renderQuality; // 0=LQ (6-step RF), 1=MQ (8-step Midpoint), 2=HQ (20-step)
+    int _renderQuality; // 0=ULTRA (2-step Consistency), 1=LQ (6-step RF), 2=MQ (8-step), 3=HQ (20-step)
+    std::string _choirPreset;     // "" = Solo, or "unison_4" / "satb_4" / "broadway_6" / "cinematic_8"
+    std::string _loudnessStd;     // "vocal_stem" | "ebu_r128" | "atsc_a85" | "gyt_262" | "streaming" | "off"
+    float _lastLufs;
 
     // Vocal macro parameters (synced with VST3 controller)
     float _macros[4]; // 0:Tension, 1:Breathiness, 2:Expression, 3:PitchShift(norm)
@@ -199,7 +202,10 @@ struct StudioSnapshot {
         _macros[1] = 0.28f; // Breathiness
         _macros[2] = 0.88f; // Expression
         _macros[3] = 0.50f; // Pitch Shift (0 st)
-        _renderQuality = 2; // HQ for manual render; Auto-Render always uses LQ (6-step Rectified Flow!)
+        _renderQuality = 3; // HQ for manual render; Auto-Render defaults to LQ/ULTRA
+        _choirPreset = "";
+        _loudnessStd = "vocal_stem";
+        _lastLufs = -16.0f;
 
         const size_t nPts = kMaxBeats * kExprResolution;
         for (int l = 0; l < kNumExprLanes; ++l) {
@@ -636,6 +642,49 @@ struct StudioSnapshot {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
+    // Experimental Multi-Voice ANE Choir submenu (SynthV 2 Choir paradigm)
+    NSMenuItem* choirSub = [[NSMenuItem alloc] initWithTitle:@"Choir Ensemble (ANE 4-8 Voices)" action:nil keyEquivalent:@""];
+    NSMenu* cMenu = [[NSMenu alloc] initWithTitle:@"Choir"];
+    NSArray<NSArray<NSString*>*>* choirOpts = @[
+        @[@"Solo Voice (Off)", @""],
+        @[@"Unison 4-Voice Stack", @"unison_4"],
+        @[@"SATB 4-Voice Choir", @"satb_4"],
+        @[@"Broadway 6-Voice Ensemble", @"broadway_6"],
+        @[@"Cinematic 8-Voice Choir", @"cinematic_8"],
+    ];
+    for (NSArray<NSString*>* pair in choirOpts) {
+        NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:pair[0] action:@selector(onSelectChoirPreset:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = pair[1];
+        if (_choirPreset == std::string([pair[1] UTF8String])) it.state = NSControlStateValueOn;
+        [cMenu addItem:it];
+    }
+    [menu setSubmenu:cMenu forItem:choirSub];
+    [menu addItem:choirSub];
+
+    // Broadcast Loudness Standard submenu (ITU-R BS.1770-4 / EBU R128 / ATSC A/85 / GY/T 262)
+    NSMenuItem* loudSub = [[NSMenuItem alloc] initWithTitle:@"Broadcast Loudness Standard" action:nil keyEquivalent:@""];
+    NSMenu* lMenu = [[NSMenu alloc] initWithTitle:@"Loudness"];
+    NSArray<NSArray<NSString*>*>* loudOpts = @[
+        @[@"DAW Vocal Stem (-16 LUFS / -1 dBTP)", @"vocal_stem"],
+        @[@"EBU R128 Broadcast (-23 LUFS / -1 dBTP)", @"ebu_r128"],
+        @[@"ATSC A/85 Broadcast (-24 LKFS / -2 dBTP)", @"atsc_a85"],
+        @[@"China GY/T 262-2012 (-24 LKFS / -2 dBTP)", @"gyt_262"],
+        @[@"Streaming Master (-14 LUFS / -1 dBTP)", @"streaming"],
+        @[@"Bypass Loudness Normalization (Off)", @"off"],
+    ];
+    for (NSArray<NSString*>* pair in loudOpts) {
+        NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:pair[0] action:@selector(onSelectLoudnessStd:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = pair[1];
+        if (_loudnessStd == std::string([pair[1] UTF8String])) it.state = NSControlStateValueOn;
+        [lMenu addItem:it];
+    }
+    [menu setSubmenu:lMenu forItem:loudSub];
+    [menu addItem:loudSub];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
     NSMenuItem* sav = [[NSMenuItem alloc] initWithTitle:@"Save Vocal Project (.ustx)..."
                                                  action:@selector(onSaveProjectMenu:) keyEquivalent:@""];
     sav.target = self;
@@ -720,6 +769,64 @@ struct StudioSnapshot {
     [self saveUstxWithDialog:YES];
 }
 
+- (void)onSelectChoirPreset:(NSMenuItem*)sender {
+    NSString* pre = sender.representedObject;
+    if (!pre) return;
+    _choirPreset = [pre UTF8String];
+    if (_choirPreset.empty()) {
+        _statusBanner = "Switched to Solo Voice";
+        [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
+    } else if (_session) {
+        _autoRendering = true;
+        _statusBanner = "Rendering ANE Choir [" + _choirPreset + "]...";
+        [self renderFrame];
+        auto sess = _session;
+        std::string pcopy = _choirPreset;
+        __weak KuSeuVocalStudioView* weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            sess->handle_http_request("POST", "/v1/choir/render",
+                "{\"preset\":\"" + pcopy + "\",\"start_note\":0,\"count\":12}");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                KuSeuVocalStudioView* s = weakSelf;
+                if (s) { s->_autoRendering = false; [s renderFrame]; }
+            });
+        });
+    }
+    [self renderFrame];
+}
+
+- (void)onSelectLoudnessStd:(NSMenuItem*)sender {
+    NSString* stdStr = sender.representedObject;
+    if (!stdStr) return;
+    _loudnessStd = [stdStr UTF8String];
+    if (_loudnessStd == "ebu_r128") _lastLufs = -23.0f;
+    else if (_loudnessStd == "atsc_a85" || _loudnessStd == "gyt_262") _lastLufs = -24.0f;
+    else if (_loudnessStd == "streaming") _lastLufs = -14.0f;
+    else _lastLufs = -16.0f;
+    _statusBanner = "Loudness standard -> " + _loudnessStd;
+    [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
+    [self renderFrame];
+}
+
+- (void)onSelectDeliveryMode:(NSMenuItem*)sender {
+    if (_popoverNoteIdx < 0 || static_cast<size_t>(_popoverNoteIdx) >= _notes.size()) return;
+    NSString* del = sender.representedObject;
+    if (!del) return;
+    [self pushUndoSnapshot];
+    std::string d = [del UTF8String];
+    auto& vn = _notes[static_cast<size_t>(_popoverNoteIdx)];
+    if (d == "rap") vn.raw.delivery = kuseu::diffsinger::VocalDelivery::Rap;
+    else if (d == "spoken") vn.raw.delivery = kuseu::diffsinger::VocalDelivery::Spoken;
+    else vn.raw.delivery = kuseu::diffsinger::VocalDelivery::Sing;
+    if (_session) {
+        _session->handle_http_request("POST", "/v1/notes/delivery",
+            "{\"id\":" + std::to_string(_popoverNoteIdx) + ",\"delivery\":\"" + d + "\"}");
+    }
+    _statusBanner = "Note delivery -> " + d + " (Auto-Rendering ANE...)";
+    [self scheduleAutoRenderAroundNote:_popoverNoteIdx];
+    [self renderFrame];
+}
+
 - (void)onExportMidiMenu:(id)sender {
     (void)sender;
     NSSavePanel* p = [NSSavePanel savePanel];
@@ -799,6 +906,19 @@ struct StudioSnapshot {
     [menu addItem:cSub];
 
     [menu addItem:[NSMenuItem separatorItem]];
+
+    // Delivery Mode submenu: Sing / Rap / Spoken (F5-TTS / Kokoro hybrid prosody)
+    NSMenuItem* delSub = [[NSMenuItem alloc] initWithTitle:@"Delivery Mode (Sing / Rap / Spoken)" action:nil keyEquivalent:@""];
+    NSMenu* dMenu = [[NSMenu alloc] initWithTitle:@"Delivery"];
+    for (NSArray<NSString*>* pair in @[@[@"Sing (Pitched Melody)", @"sing"], @[@"Rap (Rhythmic Cadence)", @"rap"], @[@"Spoken (Musical Theater Line)", @"spoken"]]) {
+        NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:pair[0] action:@selector(onSelectDeliveryMode:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = pair[1];
+        [dMenu addItem:it];
+    }
+    [menu setSubmenu:dMenu forItem:delSub];
+    [menu addItem:delSub];
+
     NSMenuItem* rawItem = [[NSMenuItem alloc] initWithTitle:@"Edit Raw Phonemes..." action:@selector(onEditRawPhonemesPicked:) keyEquivalent:@""];
     rawItem.target = self;
     [menu addItem:rawItem];
@@ -988,9 +1108,9 @@ struct StudioSnapshot {
         if (pt.x >= 82 && pt.x < 156) { _tool = ToolMode::PitchDraw; [self renderFrame]; return; }
         if (pt.x >= 160 && pt.x < 232){ _tool = ToolMode::LyricEdit; [self renderFrame]; return; }
 
-        // Quality toggle (LQ/MQ/HQ), Follow Playhead & Zoom (- / +) pills on right of subBar
+        // Quality toggle (ULT/LQ/MQ/HQ), Follow Playhead & Zoom (- / +) pills on right of subBar
         if (pt.x >= W - 182.0f && pt.x < W - 138.0f) {
-            _renderQuality = (_renderQuality + 1) % 3;
+            _renderQuality = (_renderQuality + 1) % 4;
             [self renderFrame];
             return;
         }
@@ -1063,20 +1183,22 @@ struct StudioSnapshot {
                 [self showPhonemePopoverForNote:_selectedNote phonemeIdx:0 atPoint:pt];
                 return;
             }
-            // One-click [Render ANE] button (uses selected LQ/MQ/HQ profile)
+            // One-click [Render ANE] button (uses selected ULT/LQ/MQ/HQ profile & broadcast loudness)
             if (pt.x >= W - 110.0f && pt.x < W - 12.0f) {
-                static const char* kQStr[3] = {"lq", "mq", "hq"};
-                const char* qstr = kQStr[_renderQuality % 3];
+                static const char* kQStr[4] = {"ultra", "lq", "mq", "hq"};
+                const char* qstr = kQStr[_renderQuality % 4];
                 _autoRendering = true;
-                _statusBanner = std::string("Rendering phrase on Apple M6 ANE [") + qstr + "]...";
+                _statusBanner = std::string("Rendering phrase on Apple M6 ANE [") + qstr + " · " + _loudnessStd + "]...";
                 [self renderFrame];
                 auto sess = _session;
+                std::string lstd = _loudnessStd;
                 __weak KuSeuVocalStudioView* weakSelf = self;
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     if (sess) {
                         sess->handle_http_request(
                             "POST", "/v1/render",
-                            std::string("{\"start_note\":0,\"count\":12,\"quality\":\"") + qstr + "\"}");
+                            std::string("{\"start_note\":0,\"count\":12,\"quality\":\"") + qstr +
+                            "\",\"loudness_standard\":\"" + lstd + "\"}");
                     }
                     dispatch_async(dispatch_get_main_queue(), ^{
                         KuSeuVocalStudioView* s = weakSelf;
@@ -1343,9 +1465,11 @@ struct StudioSnapshot {
         push_rect(thumbX, headerH + 20, 3.0f, 8.0f, 0.96f, 0.98f, 1.0f, 0.95f);
     }
 
-    // Quality (LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills with anodized bezels
+    // Quality (ULT/LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills with anodized bezels
     push_bevel_rect(W - 182.0f, headerH + 5, 44.0f, 24.0f,
-                    _renderQuality == 2 ? 0.09f : 0.22f, _renderQuality == 2 ? 0.26f : 0.18f, _renderQuality == 2 ? 0.20f : 0.08f, 1.0f);
+                    _renderQuality == 0 ? 0.08f : (_renderQuality == 3 ? 0.09f : 0.22f),
+                    _renderQuality == 0 ? 0.26f : (_renderQuality == 3 ? 0.26f : 0.18f),
+                    _renderQuality == 0 ? 0.36f : (_renderQuality == 3 ? 0.20f : 0.08f), 1.0f);
     push_bevel_rect(W - 134.0f, headerH + 5, 56.0f, 24.0f,
                     _followPlayhead ? 0.09f : 0.125f, _followPlayhead ? 0.32f : 0.135f, _followPlayhead ? 0.36f : 0.165f, 1.0f);
     push_bevel_rect(W - 72.0f, headerH + 5, 26.0f, 24.0f, 0.125f, 0.135f, 0.165f, 1.0f);
@@ -1401,9 +1525,14 @@ struct StudioSnapshot {
         float cx = std::max(keyW, x);
         float cw = std::max(0.0f, (x + w) - cx);
         if (cw > 1.0f) {
-            // Note body
-            push_rect(cx, y, cw, h,
-                      sel ? 0.22f : 0.13f, sel ? 0.68f : 0.48f, sel ? 0.94f : 0.74f, 0.88f);
+            // Delivery-coded note body: Sing (Cyan), Rap (Violet), Spoken (Warm Amber-Slate)
+            float nr = sel ? 0.22f : 0.13f, ng = sel ? 0.68f : 0.48f, nb = sel ? 0.94f : 0.74f;
+            if (vn.raw.delivery == kuseu::diffsinger::VocalDelivery::Rap) {
+                nr = sel ? 0.64f : 0.46f; ng = sel ? 0.38f : 0.26f; nb = sel ? 0.96f : 0.78f;
+            } else if (vn.raw.delivery == kuseu::diffsinger::VocalDelivery::Spoken) {
+                nr = sel ? 0.86f : 0.62f; ng = sel ? 0.60f : 0.44f; nb = sel ? 0.28f : 0.22f;
+            }
+            push_rect(cx, y, cw, h, nr, ng, nb, 0.88f);
             // Top glossy accent
             push_rect(cx, y, cw, 2.0f, sel ? 0.75f : 0.42f, 0.92f, 1.0f, 1.0f);
 
@@ -1621,11 +1750,24 @@ struct StudioSnapshot {
                 CGRectMake(x + 6, headerH + 8, mw - 10, 14), 10, [NSColor colorWithWhite:0.90 alpha:1.0], YES);
     }
 
-    // Quality (LQ/MQ/HQ), Follow & Zoom labels
-    NSArray<NSString*>* qLabels = @[@"LQ", @"MQ", @"HQ"];
-    add_txt(qLabels[_renderQuality % 3], CGRectMake(W - 170.0f, headerH + 10, 26, 14), 10,
-            _renderQuality == 2 ? [NSColor colorWithRed:0.36 green:0.96 blue:0.72 alpha:1.0]
-                                : [NSColor colorWithRed:1.0 green:0.84 blue:0.38 alpha:1.0], YES);
+    // Live Broadcast LUFS badge right beside the 12-segment dBFS LED meter
+    if (W >= 820.0f) {
+        NSString* stdTag = (_loudnessStd == "ebu_r128") ? @"R128"
+                         : (_loudnessStd == "gyt_262")  ? @"GY262"
+                         : (_loudnessStd == "atsc_a85") ? @"A85"
+                         : (_loudnessStd == "streaming")? @"STRM"
+                         : @"STEM";
+        add_txt([NSString stringWithFormat:@"%@ %.0f", stdTag, _lastLufs],
+                CGRectMake(W - 418.0f, 16, 68, 14), 9.0,
+                [NSColor colorWithRed:0.62 green:0.78 blue:0.94 alpha:0.88], YES);
+    }
+
+    // Quality (ULT/LQ/MQ/HQ), Follow & Zoom labels
+    NSArray<NSString*>* qLabels = @[@"ULT", @"LQ", @"MQ", @"HQ"];
+    add_txt(qLabels[_renderQuality % 4], CGRectMake(W - 172.0f, headerH + 10, 30, 14), 10,
+            _renderQuality == 0 ? [NSColor colorWithRed:0.38 green:0.90 blue:1.0 alpha:1.0]
+                                : (_renderQuality == 3 ? [NSColor colorWithRed:0.36 green:0.96 blue:0.72 alpha:1.0]
+                                                       : [NSColor colorWithRed:1.0 green:0.84 blue:0.38 alpha:1.0]), YES);
     add_txt(@"Follow", CGRectMake(W - 124.0f, headerH + 10, 44, 14), 10,
             _followPlayhead ? [NSColor colorWithRed:0.42 green:0.96 blue:0.90 alpha:1.0]
                             : [NSColor colorWithWhite:0.65 alpha:1.0], YES);
