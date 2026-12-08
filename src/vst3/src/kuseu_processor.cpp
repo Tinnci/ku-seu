@@ -95,6 +95,9 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
                         case kParamTension:        tension_ = static_cast<float>(val * 2.0 - 1.0); break;
                         case kParamPitchShift:     pitch_shift_ = static_cast<float>(val * 24.0 - 12.0); break;
                         case kParamDiffusionSteps: diffusion_steps_ = static_cast<int>(1 + val * 49.0); break;
+                        case kParamGrowl:          growl_ = static_cast<float>(val); break;
+                        case kParamFalsetto:       falsetto_ = static_cast<float>(val); break;
+                        case kParamVoicing:        voicing_ = static_cast<float>(val); break;
                         default: break;
                     }
                 }
@@ -197,13 +200,16 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
 tresult PLUGIN_API KuSeuProcessor::getState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
-    streamer.writeInt32(2); // state version 2 (adds project name, singer, lang, build version)
+    streamer.writeInt32(3); // state version 3 (adds growl, falsetto, voicing)
     streamer.writeFloat(gain_);
     streamer.writeFloat(expression_);
     streamer.writeFloat(breathiness_);
     streamer.writeFloat(tension_);
     streamer.writeFloat(pitch_shift_);
     streamer.writeInt32(diffusion_steps_);
+    streamer.writeFloat(growl_);
+    streamer.writeFloat(falsetto_);
+    streamer.writeFloat(voicing_);
 
     if (session_) {
         std::lock_guard<std::mutex> lk(session_->mutex());
@@ -237,13 +243,18 @@ tresult PLUGIN_API KuSeuProcessor::setState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
     int32 ver = 0;
-    if (!streamer.readInt32(ver) || (ver != 1 && ver != 2)) return kResultFalse;
+    if (!streamer.readInt32(ver) || (ver < 1 || ver > 3)) return kResultFalse;
     streamer.readFloat(gain_);
     streamer.readFloat(expression_);
     streamer.readFloat(breathiness_);
     streamer.readFloat(tension_);
     streamer.readFloat(pitch_shift_);
     streamer.readInt32(diffusion_steps_);
+    if (ver >= 3) {
+        streamer.readFloat(growl_);
+        streamer.readFloat(falsetto_);
+        streamer.readFloat(voicing_);
+    }
 
     if (session_) {
         std::string saved_name, saved_singer, saved_lang;

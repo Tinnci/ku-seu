@@ -23,6 +23,9 @@ enum ParamId : uint32_t {
     kParamPitchShift = 4,
     kParamDiffusionSteps = 5,
     kParamAneBackend = 6,
+    kParamGrowl = 7,
+    kParamFalsetto = 8,
+    kParamVoicing = 9,
 };
 
 } // namespace kuseu::vst3

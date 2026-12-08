@@ -54,6 +54,21 @@ tresult PLUGIN_API KuSeuController::initialize(FUnknown* context) {
     pAne->setNormalized(1.0);
     parameters.addParameter(pAne);
 
+    auto* pGrowl = new RangeParameter(STR16("Growl"), kParamGrowl, STR16("%"),
+                                      0.0, 100.0, 0.0, 0, ParameterInfo::kCanAutomate);
+    pGrowl->setPrecision(0);
+    parameters.addParameter(pGrowl);
+
+    auto* pFalsetto = new RangeParameter(STR16("Falsetto"), kParamFalsetto, STR16("%"),
+                                         0.0, 100.0, 0.0, 0, ParameterInfo::kCanAutomate);
+    pFalsetto->setPrecision(0);
+    parameters.addParameter(pFalsetto);
+
+    auto* pVoicing = new RangeParameter(STR16("Voicing"), kParamVoicing, STR16("%"),
+                                        0.0, 100.0, 100.0, 0, ParameterInfo::kCanAutomate);
+    pVoicing->setPrecision(0);
+    parameters.addParameter(pVoicing);
+
     return kResultOk;
 }
 
@@ -71,6 +86,12 @@ tresult PLUGIN_API KuSeuController::setComponentState(IBStream* state) {
     if (streamer.readFloat(tension)) setParamNormalized(kParamTension, std::clamp<double>((tension + 1.0) * 0.5, 0.0, 1.0));
     if (streamer.readFloat(pitch)) setParamNormalized(kParamPitchShift, std::clamp<double>((pitch + 12.0) / 24.0, 0.0, 1.0));
     if (streamer.readInt32(steps)) setParamNormalized(kParamDiffusionSteps, std::clamp<double>((steps - 1.0) / 49.0, 0.0, 1.0));
+    if (version >= 3) {
+        float growl = 0.0f, falsetto = 0.0f, voicing = 1.0f;
+        if (streamer.readFloat(growl)) setParamNormalized(kParamGrowl, std::clamp<double>(growl, 0.0, 1.0));
+        if (streamer.readFloat(falsetto)) setParamNormalized(kParamFalsetto, std::clamp<double>(falsetto, 0.0, 1.0));
+        if (streamer.readFloat(voicing)) setParamNormalized(kParamVoicing, std::clamp<double>(voicing, 0.0, 1.0));
+    }
     return kResultOk;
 }
 

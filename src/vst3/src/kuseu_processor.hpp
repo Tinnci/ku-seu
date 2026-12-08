@@ -41,6 +41,9 @@ private:
     float tension_ = 0.0f;
     float pitch_shift_ = 0.0f;
     int diffusion_steps_ = 20;
+    float growl_ = 0.0f;
+    float falsetto_ = 0.0f;
+    float voicing_ = 1.0f;
 
     // Lightweight MIDI monitor voice
     int active_note_ = -1;

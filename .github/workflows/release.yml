@@ -152,6 +152,7 @@ jobs:
           STAGE="${BNAME}-${TAG}-macos-arm64"
           mkdir -p "${STAGE}"
           cp -R "build/VST3/Release/${BNAME}.vst3" "${STAGE}/"
+          cp ableton/ku-seu-panel.amxd "${STAGE}/"
           cp build/kuseu-cli "${STAGE}/"
           cp build/bin/Release/kuseu_ui_preview "${STAGE}/"
           cp LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md "${STAGE}/"
