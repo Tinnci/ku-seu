@@ -2,6 +2,7 @@
 
 **Apple Neural Engine (ANE) accelerated native VST3 DiffSinger vocal synthesizer with a Metal Vocal Studio UI, OpenUtau parity, and agentic CLI/HTTP control.**
 
+![CI](https://github.com/Tinnci/ku-seu/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-000000?logo=apple)
 ![ANE](https://img.shields.io/badge/ANE%20M6-7.09%20TFLOPS%20%7C%20131%C3%97%20RT-10B981)
 ![Standard](https://img.shields.io/badge/C%2B%2B20-Objective--C%2B%2B%20%7C%20Metal-3B82F6)
