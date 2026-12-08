@@ -147,6 +147,7 @@ struct StudioSnapshot {
     int _popoverPhonemeIdx;
     bool _dirty;
     std::string _currentUstxPath;
+    std::string _activeVoiceColor;
     std::vector<StudioSnapshot> _undoStack;
     std::vector<StudioSnapshot> _redoStack;
 }
@@ -191,7 +192,8 @@ struct StudioSnapshot {
         _popoverNoteIdx = -1;
         _popoverPhonemeIdx = -1;
         _dirty = false;
-        _statusBanner = "Auto-Render ON (300ms) · Right-click note for Phoneme Picker · Cmd+S Save · Cmd+Z Undo";
+        _activeVoiceColor = "Chiaki v1.7";
+        _statusBanner = "Auto-Render ON (LQ 6-step) · Click Voice Hub for Import/Clone/HiFiSampler · Cmd+S Save";
 
         _macros[0] = 0.58f; // Tension (Broadway belt warmth)
         _macros[1] = 0.28f; // Breathiness
@@ -608,10 +610,136 @@ struct StudioSnapshot {
     });
 }
 
+- (void)showVoiceHubMenuAtPoint:(NSPoint)pt {
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@"ku-seu Voice & Project Hub"];
+    NSMenuItem* hdr = [[NSMenuItem alloc] initWithTitle:@"ku-seu Vocal Studio Hub" action:nil keyEquivalent:@""];
+    hdr.enabled = NO;
+    [menu addItem:hdr];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    // P2: Dry Vocal Import (SRF-SVB) & 5s Reference Timbre Cloning (SPSinger)
+    NSMenuItem* imp = [[NSMenuItem alloc] initWithTitle:@"Import Dry Vocal WAV (F0 + Notes · SRF-SVB)..."
+                                                 action:@selector(onImportDryVocal:) keyEquivalent:@""];
+    imp.target = self;
+    [menu addItem:imp];
+
+    NSMenuItem* cln = [[NSMenuItem alloc] initWithTitle:@"Clone 5s Reference Voice (Zero-Shot · SPSinger)..."
+                                                 action:@selector(onCloneReferenceVoice:) keyEquivalent:@""];
+    cln.target = self;
+    [menu addItem:cln];
+
+    // P1: Built-in ANE HiFiSampler for classic UTAU .oto voicebanks
+    NSMenuItem* oto = [[NSMenuItem alloc] initWithTitle:@"Load Classic UTAU .oto Voicebank (ANE HiFiSampler)..."
+                                                 action:@selector(onLoadOtoVoicebank:) keyEquivalent:@""];
+    oto.target = self;
+    [menu addItem:oto];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem* sav = [[NSMenuItem alloc] initWithTitle:@"Save Vocal Project (.ustx)..."
+                                                 action:@selector(onSaveProjectMenu:) keyEquivalent:@""];
+    sav.target = self;
+    [menu addItem:sav];
+
+    NSMenuItem* mid = [[NSMenuItem alloc] initWithTitle:@"Export Standard MIDI (.mid + Lyrics)..."
+                                                 action:@selector(onExportMidiMenu:) keyEquivalent:@""];
+    mid.target = self;
+    [menu addItem:mid];
+
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:self];
+}
+
+- (void)onImportDryVocal:(id)sender {
+    (void)sender;
+    NSOpenPanel* p = [NSOpenPanel openPanel];
+    p.title = @"Import Dry Vocal WAV (SRF-SVB F0 & Note Transcription)";
+    p.canChooseFiles = YES;
+    p.canChooseDirectories = NO;
+    __weak KuSeuVocalStudioView* weakSelf = self;
+    [p beginWithCompletionHandler:^(NSModalResponse r) {
+        KuSeuVocalStudioView* s = weakSelf;
+        if (!s || r != NSModalResponseOK || !p.URL || !s->_session) return;
+        std::string wp = [p.URL.path UTF8String];
+        auto resp = s->_session->handle_http_request("POST", "/v1/vocal/import", "{\"path\":\"" + wp + "\"}");
+        s->_statusBanner = (resp.find("\"ok\":true") != std::string::npos)
+            ? "Imported dry vocal -> transcribed notes (Auto-Rendering ANE...)"
+            : "Dry vocal import failed — ensure 16-bit PCM WAV";
+        [s markDirty];
+        [s scheduleAutoRenderAroundNote:0];
+        [s renderFrame];
+    }];
+}
+
+- (void)onCloneReferenceVoice:(id)sender {
+    (void)sender;
+    NSOpenPanel* p = [NSOpenPanel openPanel];
+    p.title = @"Select 5s Reference Dry Vocal WAV (SPSinger Timbre Clone)";
+    p.canChooseFiles = YES;
+    p.canChooseDirectories = NO;
+    __weak KuSeuVocalStudioView* weakSelf = self;
+    [p beginWithCompletionHandler:^(NSModalResponse r) {
+        KuSeuVocalStudioView* s = weakSelf;
+        if (!s || r != NSModalResponseOK || !p.URL || !s->_session) return;
+        std::string wp = [p.URL.path UTF8String];
+        auto resp = s->_session->handle_http_request("POST", "/v1/vocal/clone", "{\"path\":\"" + wp + "\",\"name\":\"cloned\"}");
+        if (resp.find("\"ok\":true") != std::string::npos) {
+            s->_activeVoiceColor = "Cloned (5s Ref)";
+            s->_statusBanner = "5s Timbre Cloned -> Voice Color [cloned] active!";
+            [s scheduleAutoRenderAroundNote:std::max(0, s->_selectedNote)];
+        } else {
+            s->_statusBanner = "Timbre clone failed — ensure 16-bit PCM WAV";
+        }
+        [s renderFrame];
+    }];
+}
+
+- (void)onLoadOtoVoicebank:(id)sender {
+    (void)sender;
+    NSOpenPanel* p = [NSOpenPanel openPanel];
+    p.title = @"Select Classic UTAU Voicebank Folder (containing oto.ini)";
+    p.canChooseFiles = YES;
+    p.canChooseDirectories = YES;
+    __weak KuSeuVocalStudioView* weakSelf = self;
+    [p beginWithCompletionHandler:^(NSModalResponse r) {
+        KuSeuVocalStudioView* s = weakSelf;
+        if (!s || r != NSModalResponseOK || !p.URL || !s->_session) return;
+        std::string dp = [p.URL.path UTF8String];
+        auto resp = s->_session->handle_http_request("POST", "/v1/hifisampler/load", "{\"path\":\"" + dp + "\"}");
+        if (resp.find("\"ok\":true") != std::string::npos) {
+            s->_activeVoiceColor = "UTAU HiFiSampler (.oto)";
+            s->_statusBanner = "Classic UTAU oto.ini loaded into In-Process ANE HiFiSampler!";
+        } else {
+            s->_statusBanner = "Failed to load oto.ini voicebank";
+        }
+        [s renderFrame];
+    }];
+}
+
+- (void)onSaveProjectMenu:(id)sender {
+    (void)sender;
+    [self saveUstxWithDialog:YES];
+}
+
+- (void)onExportMidiMenu:(id)sender {
+    (void)sender;
+    NSSavePanel* p = [NSSavePanel savePanel];
+    p.title = @"Export Standard MIDI (.mid + Lyrics)";
+    p.nameFieldStringValue = [self autoFilenameWithExt:@"mid"];
+    __weak KuSeuVocalStudioView* weakSelf = self;
+    [p beginWithCompletionHandler:^(NSModalResponse r) {
+        KuSeuVocalStudioView* s = weakSelf;
+        if (!s || r != NSModalResponseOK || !p.URL || !s->_session) return;
+        std::string mp = [p.URL.path UTF8String];
+        s->_session->handle_http_request("POST", "/v1/midi/export", "{\"path\":\"" + mp + "\"}");
+        s->_statusBanner = "Exported MIDI -> " + std::filesystem::path(mp).filename().string();
+        [s renderFrame];
+    }];
+}
+
 - (void)applyPresetIndex:(int)presetIdx {
     if (_selectedNote < 0 || static_cast<size_t>(_selectedNote) >= _notes.size()) return;
-    static const char* kPresets[4] = {"belting", "legato", "breathy", "whisper"};
-    if (presetIdx < 0 || presetIdx >= 4) return;
+    static const char* kPresets[5] = {"belting", "legato", "breathy", "growl", "falsetto"};
+    if (presetIdx < 0 || presetIdx >= 5) return;
     [self pushUndoSnapshot];
     _activePresetIdx = presetIdx;
     auto& vn = _notes[static_cast<size_t>(_selectedNote)];
@@ -848,6 +976,12 @@ struct StudioSnapshot {
     float headerH, subBarH, laneH, footerH, keyW;
     [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
 
+    // 0. Header clicks: Voice Hub menu (Import WAV / Clone 5s / UTAU .oto / Save / Export MIDI)
+    if (pt.y < headerH && pt.x >= 12.0f && pt.x < 340.0f) {
+        [self showVoiceHubMenuAtPoint:NSMakePoint(48.0f, headerH)];
+        return;
+    }
+
     // 1. Sub-bar clicks: Tool buttons (Select / Pitch / Lyric), Vocal Macros, Follow & Zoom (- / +)
     if (pt.y >= headerH && pt.y < headerH + subBarH) {
         if (pt.x >= 12 && pt.x < 78)  { _tool = ToolMode::Select;    [self renderFrame]; return; }
@@ -901,23 +1035,24 @@ struct StudioSnapshot {
         return;
     }
 
-    // 2. Expression Lane header tabs, One-click Vocal Presets & painting
+    // 2. Expression Lane header tabs (7 vocal texture lanes), One-click Vocal Presets & painting
     const float laneTop = H - footerH - laneH;
     if (pt.y >= laneTop && pt.y < H - footerH) {
         if (pt.y < laneTop + 24.0f) {
-            float tx = keyW + 8.0f;
-            for (int l = 0; l < 4; ++l) {
-                if (pt.x >= tx + l * 92.0f && pt.x < tx + (l + 1) * 92.0f - 6.0f) {
+            float tx = keyW + 6.0f;
+            const float tabStep = 66.0f;
+            for (int l = 0; l < kNumExprLanes; ++l) {
+                if (pt.x >= tx + l * tabStep && pt.x < tx + (l + 1) * tabStep - 4.0f) {
                     _activeLane = static_cast<ExprLane>(l);
                     [self renderFrame];
                     return;
                 }
             }
-            // One-click Articulation Preset pills: Belt / Legato / Breathy / Whisper
-            if (W >= 900.0f) {
-                float px0 = keyW + 382.0f;
-                for (int p = 0; p < 4; ++p) {
-                    if (pt.x >= px0 + p * 58.0f && pt.x < px0 + p * 58.0f + 54.0f) {
+            // One-click Articulation Preset pills: Belt / Legato / Breath / Growl / Fals
+            if (W >= 960.0f) {
+                float px0 = keyW + 6.0f + kNumExprLanes * tabStep + 8.0f;
+                for (int p = 0; p < 5; ++p) {
+                    if (pt.x >= px0 + p * 48.0f && pt.x < px0 + p * 48.0f + 44.0f) {
                         [self applyPresetIndex:p];
                         return;
                     }
@@ -1288,27 +1423,30 @@ struct StudioSnapshot {
     push_rect(0, laneTop, W, 1.5f, 0.22f, 0.28f, 0.40f, 1.0f);
     push_rect(0, laneTop, keyW, laneH, 0.055f, 0.065f, 0.092f, 1.0f);
 
-    // 4 Lane Selector Tabs
-    for (int l = 0; l < 4; ++l) {
+    // 7 Vocal Expression Lane Selector Tabs (Tension, Breath, Dyn, Gender, Growl, Falsetto, Voicing)
+    const float tabStep = 66.0f;
+    for (int l = 0; l < kNumExprLanes; ++l) {
         bool act = (static_cast<int>(_activeLane) == l);
-        float tx = keyW + 8.0f + l * 92.0f;
-        push_rect(tx, laneTop + 4.0f, 86.0f, 18.0f,
-                  act ? macroCol[l][0] * 0.35f : 0.10f,
-                  act ? macroCol[l][1] * 0.35f : 0.12f,
-                  act ? macroCol[l][2] * 0.35f : 0.16f, 1.0f);
+        float tx = keyW + 6.0f + l * tabStep;
+        push_rect(tx, laneTop + 4.0f, tabStep - 4.0f, 18.0f,
+                  act ? macroCol[l][0] * 0.32f : 0.10f,
+                  act ? macroCol[l][1] * 0.32f : 0.12f,
+                  act ? macroCol[l][2] * 0.32f : 0.16f, 1.0f);
+        // Tiny color dot indicator on every lane tab
+        push_rect(tx + 4.0f, laneTop + 10.5f, 4.0f, 4.0f, macroCol[l][0], macroCol[l][1], macroCol[l][2], act ? 1.0f : 0.65f);
         if (act) {
-            push_rect(tx, laneTop + 20.0f, 86.0f, 2.0f, macroCol[l][0], macroCol[l][1], macroCol[l][2], 1.0f);
+            push_rect(tx, laneTop + 20.0f, tabStep - 4.0f, 2.0f, macroCol[l][0], macroCol[l][1], macroCol[l][2], 1.0f);
         }
     }
-    // One-click Vocal Articulation Preset pills: Belt / Legato / Breathy / Whisper
-    if (W >= 900.0f) {
-        float px0 = keyW + 382.0f;
-        for (int p = 0; p < 4; ++p) {
+    // 5 One-click Vocal Articulation Preset pills: Belt / Legato / Breath / Growl / Fals
+    if (W >= 960.0f) {
+        float px0 = keyW + 6.0f + kNumExprLanes * tabStep + 8.0f;
+        for (int p = 0; p < 5; ++p) {
             bool pact = (_activePresetIdx == p);
-            push_rect(px0 + p * 58.0f, laneTop + 4.0f, 54.0f, 18.0f,
+            push_rect(px0 + p * 48.0f, laneTop + 4.0f, 44.0f, 18.0f,
                       pact ? 0.32f : 0.11f, pact ? 0.24f : 0.13f, pact ? 0.42f : 0.18f, 1.0f);
             if (pact) {
-                push_rect(px0 + p * 58.0f, laneTop + 20.0f, 54.0f, 2.0f, 0.78f, 0.56f, 0.98f, 1.0f);
+                push_rect(px0 + p * 48.0f, laneTop + 20.0f, 44.0f, 2.0f, 0.78f, 0.56f, 0.98f, 1.0f);
             }
         }
     }
@@ -1316,13 +1454,14 @@ struct StudioSnapshot {
     push_rect(W - 226.0f, laneTop + 4.0f, 108.0f, 18.0f, 0.28f, 0.22f, 0.10f, 1.0f);
     push_rect(W - 110.0f, laneTop + 4.0f, 98.0f, 18.0f, 0.08f, 0.34f, 0.24f, 1.0f);
 
-    // Paint active expression curve
+    // Paint active expression curve with 25% / 50% / 75% subtle horizontal guides
     const int li = static_cast<int>(_activeLane);
     const auto& curve = _exprCurves[li];
     const float laneBodyTop = laneTop + 26.0f;
     const float laneInnerH = laneH - 32.0f;
-    // Midline (50%)
-    push_rect(keyW, laneBodyTop + laneInnerH * 0.5f, W - keyW, 0.8f, 0.16f, 0.20f, 0.28f, 1.0f);
+    push_rect(keyW, laneBodyTop + laneInnerH * 0.25f, W - keyW, 0.6f, 0.12f, 0.15f, 0.21f, 1.0f);
+    push_rect(keyW, laneBodyTop + laneInnerH * 0.50f, W - keyW, 0.9f, 0.18f, 0.22f, 0.31f, 1.0f);
+    push_rect(keyW, laneBodyTop + laneInnerH * 0.75f, W - keyW, 0.6f, 0.12f, 0.15f, 0.21f, 1.0f);
 
     int i0 = std::max(0, static_cast<int>(std::floor(_scrollX * kExprResolution)));
     int i1 = std::min(static_cast<int>(curve.size()) - 1,
@@ -1421,11 +1560,12 @@ struct StudioSnapshot {
     NSString* dawSuffix = _dawConnected
         ? (_dawPlaying ? @"  ·  DAW SYNC ▶" : @"  ·  DAW SYNC")
         : @"";
-    add_txt([NSString stringWithFormat:@"Chiaki v1.7 (EN/JA/ZH)  ·  %@%@  ·  %.1f BPM%@",
+    add_txt([NSString stringWithFormat:@"%@ ▾  ·  %@%@  ·  %.1f BPM%@",
+             [NSString stringWithUTF8String:_activeVoiceColor.c_str()],
              [NSString stringWithUTF8String:_projectName.c_str()], dirtyDot, _bpm, dawSuffix],
             CGRectMake(48, 26, std::max(260.0f, W - 395.0f), 15), 10,
             _dawPlaying ? [NSColor colorWithRed:0.45 green:0.95 blue:0.78 alpha:1.0]
-                        : [NSColor colorWithWhite:0.68 alpha:1.0], NO);
+                        : [NSColor colorWithWhite:0.72 alpha:1.0], NO);
     add_txt(_autoRendering ? @"ANE M6 · Auto-Rendering..." : @"ANE M6 · 7.09 TFLOPS · 131x RT",
             CGRectMake(W - 210, 16, 194, 15), 10,
             _autoRendering ? [NSColor colorWithRed:1.0 green:0.82 blue:0.32 alpha:1.0]
@@ -1490,8 +1630,9 @@ struct StudioSnapshot {
         float y = gridTop + static_cast<float>(_maxMidi - vn.raw.midi_note) * rowH;
 
         if (!vn.raw.lyric.empty()) {
+            CGFloat lyrFont = (w < 34.0f) ? 8.8 : 10.2;
             add_txt([NSString stringWithUTF8String:vn.raw.lyric.c_str()],
-                    CGRectMake(x + 3, y + 2, std::max(18.0f, w - 4.0f), 14), 10.5, [NSColor whiteColor], YES);
+                    CGRectMake(x + 2, y + 2, std::max(20.0f, w - 2.0f), 14), lyrFont, [NSColor whiteColor], YES);
         }
         // Compact phoneme readout right below the note when selected or wide enough
         if (i == _selectedNote || w >= 42.0f) {
@@ -1507,19 +1648,25 @@ struct StudioSnapshot {
         }
     }
 
-    // Expression lane tab labels
-    NSArray<NSString*>* laneNames = @[@"Tension", @"Breathiness", @"Dynamics", @"Gender"];
+    // 7 Expression lane tab labels + active lane readout in left gutter
+    NSArray<NSString*>* laneNames = @[@"Tension", @"Breath", @"Dyn", @"Gender", @"Growl", @"Fals", @"Voic"];
     add_txt(@"EXPR", CGRectMake(12, laneTop + 7, 40, 14), 9, [NSColor colorWithWhite:0.55 alpha:1.0], YES);
-    for (int l = 0; l < 4; ++l) {
-        add_txt(laneNames[l], CGRectMake(keyW + 14.0f + l * 92.0f, laneTop + 6.0f, 78, 14),
-                10, (static_cast<int>(_activeLane) == l) ? [NSColor whiteColor] : [NSColor colorWithWhite:0.60 alpha:1.0], YES);
+    const int sampleIdx = std::clamp(static_cast<int>(_scrollX * kExprResolution), 0, static_cast<int>(curve.size()) - 1);
+    const int pct = static_cast<int>(std::lround(curve[static_cast<size_t>(sampleIdx)] * 100.0f));
+    add_txt([NSString stringWithFormat:@"%@\n%d%%", laneNames[li], pct],
+            CGRectMake(6, laneBodyTop + 14, 48, 30), 8.5,
+            [NSColor colorWithRed:macroCol[li][0] green:macroCol[li][1] blue:macroCol[li][2] alpha:0.92], YES);
+
+    for (int l = 0; l < kNumExprLanes; ++l) {
+        add_txt(laneNames[l], CGRectMake(keyW + 16.0f + l * tabStep, laneTop + 6.0f, tabStep - 16.0f, 14),
+                9.5, (static_cast<int>(_activeLane) == l) ? [NSColor whiteColor] : [NSColor colorWithWhite:0.62 alpha:1.0], YES);
     }
-    if (W >= 900.0f) {
-        NSArray<NSString*>* presetLabels = @[@"Belt", @"Legato", @"Breathy", @"Whisper"];
-        float px0 = keyW + 382.0f;
-        for (int p = 0; p < 4; ++p) {
-            add_txt(presetLabels[p], CGRectMake(px0 + p * 58.0f + 5.0f, laneTop + 6.0f, 48, 14),
-                    9.5, (_activePresetIdx == p) ? [NSColor colorWithRed:0.92 green:0.80 blue:1.0 alpha:1.0]
+    if (W >= 960.0f) {
+        NSArray<NSString*>* presetLabels = @[@"Belt", @"Leg", @"Brth", @"Grwl", @"Fals"];
+        float px0 = keyW + 6.0f + kNumExprLanes * tabStep + 8.0f;
+        for (int p = 0; p < 5; ++p) {
+            add_txt(presetLabels[p], CGRectMake(px0 + p * 48.0f + 5.0f, laneTop + 6.0f, 38, 14),
+                    9.0, (_activePresetIdx == p) ? [NSColor colorWithRed:0.92 green:0.80 blue:1.0 alpha:1.0]
                                                  : [NSColor colorWithWhite:0.66 alpha:1.0], YES);
         }
     }
