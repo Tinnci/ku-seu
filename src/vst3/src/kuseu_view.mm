@@ -212,7 +212,11 @@ constexpr int kMaxBeats = 380;
 
             NSError* err = nil;
             id<MTLLibrary> lib = [_device newLibraryWithSource:kMetalShaderSrc options:nil error:&err];
-            if (lib) {
+            if (!lib) {
+                std::fprintf(stderr, "[kuseu::ui] MSL compile error: %s\n",
+                             err ? [[err localizedDescription] UTF8String] : "nil");
+                std::fflush(stderr);
+            } else {
                 MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
                 desc.vertexFunction = [lib newFunctionWithName:@"vs_main"];
                 desc.fragmentFunction = [lib newFunctionWithName:@"fs_main"];
@@ -221,6 +225,11 @@ constexpr int kMaxBeats = 380;
                 desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
                 desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
                 _pipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
+                if (!_pipeline) {
+                    std::fprintf(stderr, "[kuseu::ui] Pipeline error: %s\n",
+                                 err ? [[err localizedDescription] UTF8String] : "nil");
+                    std::fflush(stderr);
+                }
             }
         }
 
@@ -830,6 +839,7 @@ constexpr int kMaxBeats = 380;
         std::fprintf(stderr, "[kuseu::ui] Metal frame OK: bounds=%.0fx%.0f drawable=%.0fx%.0f verts=%zu notes=%zu\n",
                      W, H, _metalLayer.drawableSize.width, _metalLayer.drawableSize.height,
                      verts.size(), _notes.size());
+        std::fflush(stderr);
     }
 
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -985,7 +995,7 @@ tresult PLUGIN_API KuSeuMetalView::isPlatformTypeSupported(FIDString type) {
 }
 
 tresult PLUGIN_API KuSeuMetalView::attached(void* parent, FIDString type) {
-    if (!parent || !isPlatformTypeSupported(type)) return kResultFalse;
+    if (!parent || isPlatformTypeSupported(type) != kResultTrue) return kResultFalse;
 
     NSView* parentView = (__bridge NSView*)parent;
     parentView.wantsLayer = YES;
