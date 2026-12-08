@@ -1253,48 +1253,67 @@ struct StudioSnapshot {
         verts.push_back({bx, by, r, g, b, a});
     };
 
-    // 1. Header Bar (Vocalist Identity + ANE Telemetry)
-    push_rect(0, 0, W, headerH, 0.06f, 0.07f, 0.10f, 1.0f);
-    push_rect(0, headerH - 1, W, 1, 0.16f, 0.21f, 0.30f, 1.0f);
-    // Singer avatar pill
-    push_rect(12, 9, 28, 28, 0.20f, 0.45f, 0.78f, 1.0f);
-    push_rect(14, 11, 24, 24, 0.12f, 0.22f, 0.38f, 1.0f);
-    // Stereo Output Peak VU Meter (L/R) beside ANE badge (visible when width >= 820)
+    auto push_bevel_rect = [&](float x, float y, float w, float h,
+                               float r, float g, float b, float a,
+                               float br = 0.24f, float bg = 0.27f, float bb = 0.34f, float ba = 0.55f) {
+        push_rect(x, y, w, h, r, g, b, a);
+        // Subtle 1px hardware-style hairline border + top specular edge
+        push_rect(x, y, w, 1.0f, std::min(1.0f, r + 0.08f), std::min(1.0f, g + 0.09f), std::min(1.0f, b + 0.11f), ba);
+        push_rect(x, y + h - 1.0f, w, 1.0f, br * 0.45f, bg * 0.45f, bb * 0.45f, ba);
+        push_rect(x, y, 1.0f, h, br * 0.75f, bg * 0.75f, bb * 0.75f, ba * 0.7f);
+        push_rect(x + w - 1.0f, y, 1.0f, h, br * 0.75f, bg * 0.75f, bb * 0.75f, ba * 0.7f);
+    };
+
+    // 1. Header Bar (Ableton-native Dark Anodized Chassis + Vocalist Identity + LED VU + ANE Telemetry)
+    push_rect(0, 0, W, headerH, 0.082f, 0.088f, 0.106f, 1.0f);
+    push_rect(0, 0, W, 1.0f, 0.20f, 0.23f, 0.29f, 0.65f);
+    push_rect(0, headerH - 1, W, 1, 0.04f, 0.045f, 0.06f, 1.0f);
+    // Singer avatar badge with anodized bezel
+    push_bevel_rect(12, 9, 28, 28, 0.14f, 0.24f, 0.40f, 1.0f, 0.34f, 0.62f, 0.94f, 0.85f);
+    push_rect(15, 12, 22, 22, 0.09f, 0.14f, 0.24f, 1.0f);
+
+    // 12-Segment Pro-Audio Stereo LED Peak VU Meter (L/R) beside ANE badge
     if (W >= 820.0f) {
-        const float vuX = W - 332.0f;
-        const float vuW = 86.0f;
-        push_rect(vuX, 11, vuW, 24, 0.045f, 0.055f, 0.08f, 1.0f);
-        auto draw_meter_bar = [&](float yBar, float level) {
-            push_rect(vuX + 6.0f, yBar, vuW - 12.0f, 5.0f, 0.11f, 0.13f, 0.18f, 1.0f);
-            float fill = std::clamp(level, 0.0f, 1.0f) * (vuW - 12.0f);
-            if (fill > 0.5f) {
-                float r = (level > 0.85f) ? 0.96f : (level > 0.65f ? 0.96f : 0.22f);
-                float g = (level > 0.85f) ? 0.28f : (level > 0.65f ? 0.72f : 0.90f);
-                float b = (level > 0.85f) ? 0.28f : (level > 0.65f ? 0.20f : 0.62f);
-                push_rect(vuX + 6.0f, yBar, fill, 5.0f, r, g, b, 0.95f);
+        const float vuX = W - 344.0f;
+        const float vuW = 98.0f;
+        push_bevel_rect(vuX, 10, vuW, 26, 0.048f, 0.052f, 0.066f, 1.0f);
+        constexpr int kSegs = 12;
+        const float segW = 5.5f;
+        const float segGap = 1.8f;
+        auto draw_led_bar = [&](float yBar, float level) {
+            for (int s = 0; s < kSegs; ++s) {
+                const float thresh = static_cast<float>(s + 1) / static_cast<float>(kSegs);
+                const bool lit = (level >= thresh - 0.05f);
+                const float sx = vuX + 6.0f + s * (segW + segGap);
+                float cr = (s >= 10) ? 0.96f : (s >= 7 ? 0.96f : 0.20f);
+                float cg = (s >= 10) ? 0.26f : (s >= 7 ? 0.72f : 0.88f);
+                float cb = (s >= 10) ? 0.28f : (s >= 7 ? 0.18f : 0.58f);
+                float dim = lit ? 1.0f : 0.16f;
+                push_rect(sx, yBar, segW, 5.0f, cr * dim, cg * dim, cb * dim, 1.0f);
             }
         };
-        draw_meter_bar(16.0f, _meterL);
-        draw_meter_bar(24.0f, _meterR);
+        draw_led_bar(16.0f, _meterL);
+        draw_led_bar(24.0f, _meterR);
     }
-    // ANE M6 badge (turns glowing amber during 300ms debounced Auto-Render)
+    // ANE M6 hardware status module (turns glowing amber during 300ms debounced Auto-Render)
     if (_autoRendering) {
-        push_rect(W - 234, 10, 222, 26, 0.30f, 0.20f, 0.06f, 1.0f);
+        push_bevel_rect(W - 234, 10, 222, 26, 0.24f, 0.16f, 0.05f, 1.0f, 0.96f, 0.72f, 0.22f, 0.75f);
         push_rect(W - 224, 19, 8, 8, 1.0f, 0.78f, 0.24f, 1.0f);
     } else {
-        push_rect(W - 234, 10, 222, 26, 0.06f, 0.24f, 0.20f, 1.0f);
-        push_rect(W - 224, 19, 8, 8, 0.22f, 0.94f, 0.64f, 1.0f);
+        push_bevel_rect(W - 234, 10, 222, 26, 0.055f, 0.18f, 0.15f, 1.0f, 0.22f, 0.86f, 0.62f, 0.65f);
+        push_rect(W - 224, 19, 8, 8, 0.24f, 0.96f, 0.66f, 1.0f);
     }
 
-    // 2. Vocal Studio Sub-Bar (Tools + 4 Vocal Macro Sliders + Follow/Zoom)
-    push_rect(0, headerH, W, subBarH, 0.08f, 0.095f, 0.13f, 1.0f);
-    push_rect(0, rulerTop - 1, W, 1, 0.17f, 0.22f, 0.31f, 1.0f);
+    // 2. Vocal Studio Sub-Bar (Tactile Tool Buttons + Hardware Macro Faders + Quality/Follow/Zoom)
+    push_rect(0, headerH, W, subBarH, 0.102f, 0.110f, 0.132f, 1.0f);
+    push_rect(0, rulerTop - 1, W, 1, 0.045f, 0.050f, 0.065f, 1.0f);
     const float toolX[3] = {12, 82, 160};
     const float toolW[3] = {64, 72, 70};
     for (int t = 0; t < 3; ++t) {
         bool active = (static_cast<int>(_tool) == t);
-        push_rect(toolX[t], headerH + 5, toolW[t], 24,
-                  active ? 0.18f : 0.12f, active ? 0.48f : 0.14f, active ? 0.76f : 0.19f, 1.0f);
+        push_bevel_rect(toolX[t], headerH + 5, toolW[t], 24,
+                        active ? 0.18f : 0.125f, active ? 0.46f : 0.135f, active ? 0.74f : 0.165f, 1.0f,
+                        active ? 0.42f : 0.24f, active ? 0.76f : 0.26f, active ? 1.0f : 0.32f, 0.75f);
     }
 
     // 7 Vocal Expression Colors (Tension, Breath, Dynamics, Gender, Growl, Falsetto, Voicing)
@@ -1311,17 +1330,23 @@ struct StudioSnapshot {
     float mw = std::min(106.0f, (W - mx0 - 196.0f) / 4.0f - 8.0f);
     for (int i = 0; i < 4; ++i) {
         float x = mx0 + i * (mw + 8.0f);
-        push_rect(x, headerH + 6, mw, 22, 0.11f, 0.13f, 0.18f, 1.0f);
-        push_rect(x, headerH + 22, mw * _macros[i], 6, macroCol[i][0], macroCol[i][1], macroCol[i][2], 0.95f);
+        push_bevel_rect(x, headerH + 5, mw, 24, 0.068f, 0.075f, 0.095f, 1.0f);
+        // Center detent tick (0% / 0.0st)
+        push_rect(x + mw * 0.5f, headerH + 21, 1.0f, 6.0f, 0.32f, 0.36f, 0.44f, 0.75f);
+        float fillW = std::max(2.0f, mw * _macros[i]);
+        push_rect(x + 1.0f, headerH + 22, fillW - 1.0f, 5.0f, macroCol[i][0], macroCol[i][1], macroCol[i][2], 0.92f);
+        // Crisp luminous fader thumb cap
+        float thumbX = std::clamp(x + fillW - 1.5f, x + 1.0f, x + mw - 3.5f);
+        push_rect(thumbX, headerH + 20, 3.0f, 8.0f, 0.96f, 0.98f, 1.0f, 0.95f);
     }
 
-    // Quality (LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills on right of Sub-Bar
-    push_rect(W - 182.0f, headerH + 6, 44.0f, 22.0f,
-              _renderQuality == 2 ? 0.10f : 0.22f, _renderQuality == 2 ? 0.32f : 0.20f, _renderQuality == 2 ? 0.24f : 0.10f, 1.0f);
-    push_rect(W - 134.0f, headerH + 6, 56.0f, 22.0f,
-              _followPlayhead ? 0.10f : 0.12f, _followPlayhead ? 0.36f : 0.14f, _followPlayhead ? 0.40f : 0.19f, 1.0f);
-    push_rect(W - 72.0f, headerH + 6, 26.0f, 22.0f, 0.12f, 0.14f, 0.19f, 1.0f);
-    push_rect(W - 42.0f, headerH + 6, 26.0f, 22.0f, 0.12f, 0.14f, 0.19f, 1.0f);
+    // Quality (LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills with anodized bezels
+    push_bevel_rect(W - 182.0f, headerH + 5, 44.0f, 24.0f,
+                    _renderQuality == 2 ? 0.09f : 0.22f, _renderQuality == 2 ? 0.26f : 0.18f, _renderQuality == 2 ? 0.20f : 0.08f, 1.0f);
+    push_bevel_rect(W - 134.0f, headerH + 5, 56.0f, 24.0f,
+                    _followPlayhead ? 0.09f : 0.125f, _followPlayhead ? 0.32f : 0.135f, _followPlayhead ? 0.36f : 0.165f, 1.0f);
+    push_bevel_rect(W - 72.0f, headerH + 5, 26.0f, 24.0f, 0.125f, 0.135f, 0.165f, 1.0f);
+    push_bevel_rect(W - 42.0f, headerH + 5, 26.0f, 24.0f, 0.125f, 0.135f, 0.165f, 1.0f);
 
     // 2.5 Bar/Beat Timeline Ruler
     push_rect(0, rulerTop, W, rulerH, 0.055f, 0.065f, 0.095f, 1.0f);
@@ -1411,7 +1436,9 @@ struct StudioSnapshot {
             float vib = vibEnv * vn.vibrato_depth * std::sin(t * bDur * 18.0f);
             float py = baseY - (scoop + vib) * rowH;
             if (px >= keyW && lx >= keyW) {
-                push_seg(lx, ly, px, py, 2.2f, 1.0f, 0.82f, 0.26f, 0.96f);
+                // Dual-layer luminous F0 curve: soft outer golden halo + crisp bright core
+                push_seg(lx, ly, px, py, 5.2f, 1.0f, 0.76f, 0.18f, 0.20f);
+                push_seg(lx, ly, px, py, 2.0f, 1.0f, 0.86f, 0.34f, 0.98f);
             }
             lx = px; ly = py;
         }
@@ -1472,10 +1499,14 @@ struct StudioSnapshot {
         float y0 = laneBodyTop + (1.0f - curve[static_cast<size_t>(i)]) * laneInnerH;
         float y1 = laneBodyTop + (1.0f - curve[static_cast<size_t>(i + 1)]) * laneInnerH;
         if (x0 < keyW || x1 > W) continue;
-        // Soft area fill under curve
-        push_rect(x0, std::min(y0, y1), std::max(1.0f, x1 - x0), (laneBodyTop + laneInnerH) - std::min(y0, y1),
-                  macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.16f);
-        push_seg(x0, y0, x1, y1, 2.4f, macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.98f);
+        // Multi-band soft vertical gradient glow under curve
+        const float topY = std::min(y0, y1);
+        const float fillH = (laneBodyTop + laneInnerH) - topY;
+        const float segW = std::max(1.0f, x1 - x0);
+        push_rect(x0, topY, segW, fillH * 0.45f, macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.20f);
+        push_rect(x0, topY + fillH * 0.45f, segW, fillH * 0.55f, macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.08f);
+        push_seg(x0, y0, x1, y1, 5.0f, macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.18f);
+        push_seg(x0, y0, x1, y1, 2.2f, macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.98f);
     }
 
     // 6.5 Live DAW Transport Playhead Cursor (synced to Ableton Live ProcessContext::projectTimeMusic)
@@ -1513,7 +1544,7 @@ struct StudioSnapshot {
     rp.colorAttachments[0].texture = drawable.texture;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.07, 0.08, 0.11, 1.0);
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.075, 0.080, 0.098, 1.0);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
@@ -1719,7 +1750,7 @@ struct StudioSnapshot {
     rp.colorAttachments[0].texture = tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.07, 0.08, 0.11, 1.0);
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.075, 0.080, 0.098, 1.0);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];

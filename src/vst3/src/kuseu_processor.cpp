@@ -28,6 +28,7 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
     tresult res = AudioEffect::initialize(context);
     if (res != kResultOk) return res;
 
+    addAudioInput(STR16("Stereo In"), SpeakerArr::kStereo);
     addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
     addEventInput(STR16("MIDI In"), 16);
 
@@ -125,9 +126,15 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
     float* out_l = data.outputs[0].channelBuffers32[0];
     float* out_r = (data.outputs[0].numChannels > 1) ? data.outputs[0].channelBuffers32[1] : nullptr;
 
+    const float* in_l = (data.numInputs > 0 && data.inputs[0].numChannels > 0) ? data.inputs[0].channelBuffers32[0] : nullptr;
+    const float* in_r = (data.numInputs > 0 && data.inputs[0].numChannels > 1) ? data.inputs[0].channelBuffers32[1] : in_l;
+
+    // Pass through dry vocal input (when inserted as an audio effect on an audio track)
+    // attenuated gently when ANE synthesized vocal is also active.
+    const float dry_mix = (in_l != nullptr) ? (1.0f - 0.5f * expression_) : 0.0f;
     for (int32 i = 0; i < data.numSamples; ++i) {
-        if (out_l) out_l[i] = 0.0f;
-        if (out_r) out_r[i] = 0.0f;
+        if (out_l) out_l[i] = in_l ? (in_l[i] * dry_mix) : 0.0f;
+        if (out_r) out_r[i] = in_r ? (in_r[i] * dry_mix) : 0.0f;
     }
 
     const bool daw_playing = data.processContext && (data.processContext->state & ProcessContext::kPlaying);
