@@ -36,6 +36,10 @@ public:
     // Revision counter incremented whenever notes/phonemes/render change (for UI auto-refresh)
     uint64_t revision() const noexcept { return revision_.load(std::memory_order_acquire); }
 
+    // Self-contained JSON project state serialization/restoration (used by VST3 State v4)
+    std::string serialize_project_state() const;
+    bool restore_project_state(const std::string& json);
+
     // Lock-free RT-safe render preemption counter (called from VST3 audio thread on knob turns)
     uint64_t cancel_renders() noexcept { return render_gen_.fetch_add(1, std::memory_order_acq_rel) + 1; }
 
@@ -64,7 +68,7 @@ public:
     float take_daw_peak_r() noexcept { return daw_peak_r_.exchange(0.0f, std::memory_order_relaxed); }
 
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
     diffsinger::FullDiffSingerEngine engine_;
     diffsinger::AneHiFiSampler hifisampler_;
     diffsinger::UstxProject project_;
@@ -91,6 +95,7 @@ public:
     bool start();
     void stop();
     uint16_t port() const noexcept { return port_; }
+    uint16_t bound_port() const noexcept { return bound_port_.load(std::memory_order_acquire); }
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
 private:
@@ -98,6 +103,7 @@ private:
 
     std::shared_ptr<VocalSession> session_;
     uint16_t port_ = 59990;
+    std::atomic<uint16_t> bound_port_{0};
     int listen_fd_ = -1;
     std::atomic<bool> running_{false};
     std::thread worker_;

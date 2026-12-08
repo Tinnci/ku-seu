@@ -450,6 +450,124 @@ static int run_portable_unit_tests() {
         std::printf("[PASS] U14. Multi-Phrase Merge & Anti-Silence Gate (5/5 phrases audible, non-destructive partial edit OK)\n");
     }
 
+    // U15. Project State v4 Serialization, Note CRUD HTTP API & Multi-Instance Auto-Port Discovery
+    {
+        auto sess1 = std::make_shared<kuseu::agent::VocalSession>();
+        {
+            std::lock_guard<std::mutex> lk(sess1->mutex());
+            auto& p = sess1->project_locked();
+            p.name = "StateV4_Roundtrip";
+            p.bpm = 132.5;
+            p.default_lang = "en";
+
+            kuseu::diffsinger::UstxNote n0;
+            n0.position_ticks = 0;
+            n0.duration_ticks = 480;
+            n0.midi_note = 64;
+            n0.lyric = "hello";
+            n0.has_phoneme_override = true;
+            n0.phonemes = {
+                {"en/hh", 0.20f, 0.0f, false},
+                {"en/eh", 0.50f, 0.0f, true},
+                {"en/l", 0.30f, 0.0f, false},
+            };
+            n0.tension = 0.25f;
+            n0.breathiness = -0.10f;
+
+            kuseu::diffsinger::UstxNote n1;
+            n1.position_ticks = 480;
+            n1.duration_ticks = 960;
+            n1.midi_note = 67;
+            n1.lyric = "world";
+            p.notes = {n0, n1};
+        }
+
+        // 1. Lossless serialize_project_state() -> restore_project_state() round-trip
+        const std::string state_json = sess1->serialize_project_state();
+        KUSEU_CHECK(!state_json.empty() && state_json.find("StateV4_Roundtrip") != std::string::npos,
+                    "serialize_project_state returns non-empty JSON with project name");
+
+        auto sess2 = std::make_shared<kuseu::agent::VocalSession>();
+        KUSEU_CHECK(sess2->restore_project_state(state_json), "restore_project_state succeeds");
+        {
+            std::lock_guard<std::mutex> lk(sess2->mutex());
+            const auto& p2 = sess2->project_locked();
+            KUSEU_CHECK(p2.name == "StateV4_Roundtrip", "restored project name matches");
+            KUSEU_CHECK(std::fabs(p2.bpm - 132.5) < 1e-3, "restored BPM matches");
+            KUSEU_CHECK(p2.notes.size() == 2, "restored 2 notes");
+            KUSEU_CHECK(p2.notes[0].position_ticks == 0 && p2.notes[0].duration_ticks == 480 &&
+                            p2.notes[0].midi_note == 64 && p2.notes[0].lyric == "hello",
+                        "restored note 0 geometry & lyric match");
+            KUSEU_CHECK(p2.notes[0].has_phoneme_override && p2.notes[0].phonemes.size() == 3,
+                        "restored note 0 phoneme override preserved");
+            KUSEU_CHECK(p2.notes[0].phonemes[0].symbol == "en/hh" &&
+                            p2.notes[0].phonemes[1].symbol == "en/eh" &&
+                            p2.notes[0].phonemes[2].symbol == "en/l",
+                        "restored note 0 phoneme symbols match");
+            KUSEU_CHECK(std::fabs(p2.notes[0].phonemes[1].duration_ratio - 0.50f) < 1e-3f &&
+                            p2.notes[0].phonemes[1].is_vowel,
+                        "restored note 0 phoneme ratio & vowel flag match");
+            KUSEU_CHECK(p2.notes[1].position_ticks == 480 && p2.notes[1].duration_ticks == 960 &&
+                            p2.notes[1].midi_note == 67 && p2.notes[1].lyric == "world",
+                        "restored note 1 geometry & lyric match");
+        }
+
+        // 2. Note CRUD & Phoneme Reset HTTP endpoints
+        auto r_add = sess2->handle_http_request(
+            "POST", "/v1/notes/add",
+            "{\"position_ticks\":1440,\"duration_ticks\":480,\"midi\":69,\"lyric\":\"sky\"}");
+        KUSEU_CHECK(r_add.find("\"ok\":true") != std::string::npos, "POST /v1/notes/add returns ok:true");
+        {
+            std::lock_guard<std::mutex> lk(sess2->mutex());
+            const auto& notes = sess2->project_locked().notes;
+            KUSEU_CHECK(notes.size() == 3 && notes[2].position_ticks == 1440 &&
+                            notes[2].duration_ticks == 480 && notes[2].midi_note == 69 &&
+                            notes[2].lyric == "sky",
+                        "added note present in session");
+        }
+
+        auto r_upd = sess2->handle_http_request(
+            "POST", "/v1/notes/update",
+            "{\"id\":2,\"position_ticks\":1920,\"duration_ticks\":720,\"midi\":71}");
+        KUSEU_CHECK(r_upd.find("\"ok\":true") != std::string::npos, "POST /v1/notes/update returns ok:true");
+        {
+            std::lock_guard<std::mutex> lk(sess2->mutex());
+            const auto& n2 = sess2->project_locked().notes[2];
+            KUSEU_CHECK(n2.position_ticks == 1920 && n2.duration_ticks == 720 && n2.midi_note == 71,
+                        "updated note geometry reflected in session");
+        }
+
+        auto r_rst = sess2->handle_http_request("POST", "/v1/phonemes/reset", "{\"id\":0}");
+        KUSEU_CHECK(r_rst.find("\"ok\":true") != std::string::npos, "POST /v1/phonemes/reset returns ok:true");
+        {
+            std::lock_guard<std::mutex> lk(sess2->mutex());
+            KUSEU_CHECK(!sess2->project_locked().notes[0].has_phoneme_override,
+                        "phoneme reset clears has_phoneme_override");
+        }
+
+        auto r_del = sess2->handle_http_request("POST", "/v1/notes/delete", "{\"id\":2}");
+        KUSEU_CHECK(r_del.find("\"ok\":true") != std::string::npos, "POST /v1/notes/delete returns ok:true");
+        {
+            std::lock_guard<std::mutex> lk(sess2->mutex());
+            KUSEU_CHECK(sess2->project_locked().notes.size() == 2, "deleted note removed from session");
+        }
+
+        // 3. Multi-instance auto-port discovery on shared base port 59993 -> 59994
+        kuseu::agent::AgentHttpServer s1(sess1, 59993);
+        KUSEU_CHECK(s1.start(), "start first AgentHttpServer on base port 59993");
+        kuseu::agent::AgentHttpServer s2(sess2, 59993);
+        KUSEU_CHECK(s2.start(), "start second AgentHttpServer on same base port 59993");
+        KUSEU_CHECK(s2.bound_port() == s1.bound_port() + 1,
+                    "second AgentHttpServer auto-binds s1.bound_port() + 1");
+        const uint16_t p1 = s1.bound_port();
+        const uint16_t p2 = s2.bound_port();
+        s2.stop();
+        s1.stop();
+
+        std::printf("[PASS] U15. Project State v4 Roundtrip, Note CRUD API & Multi-Instance Ports (%u -> %u)\n",
+                    static_cast<unsigned>(p1), static_cast<unsigned>(p2));
+    }
+
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");
     return 0;
 }

@@ -181,6 +181,16 @@ struct StudioSnapshot {
     int _draggingPhonemeSep; // -1 none, >=0 separator index between phoneme[sep] and phoneme[sep+1]
     int _draggingMacro; // -1 none, 0..3 macros
 
+    // Smart Tool note editing & Snap Grid
+    int _snapGrid; // 0=1/4, 1=1/8 (default), 2=1/16, 3=Off
+    int _noteDragMode; // 0=none, 1=move, 2=resizeLeft, 3=resizeRight
+    int64_t _dragOrigPosTicks;
+    int64_t _dragOrigDurTicks;
+    int _dragOrigMidi;
+    float _dragStartX;
+    float _dragStartY;
+    bool _noteDragMoved;
+
     // 7 paintable expression lanes (Tension, Breathiness, Dynamics, Gender, Growl, Falsetto, Voicing)
     std::vector<float> _exprCurves[kNumExprLanes];
     int _renderQuality; // 0=ULTRA (2-step Consistency), 1=LQ (6-step RF), 2=MQ (8-step), 3=HQ (20-step)
@@ -264,6 +274,14 @@ struct StudioSnapshot {
         _draggingPitch = false;
         _draggingPhonemeSep = -1;
         _draggingMacro = -1;
+        _snapGrid = 1; // 1/8 default
+        _noteDragMode = 0;
+        _dragOrigPosTicks = 0;
+        _dragOrigDurTicks = 480;
+        _dragOrigMidi = 60;
+        _dragStartX = 0.0f;
+        _dragStartY = 0.0f;
+        _noteDragMoved = false;
         _editingNoteIdx = -1;
         _editingPhonemes = false;
         _session = kuseu::agent::global_session();
@@ -480,6 +498,9 @@ struct StudioSnapshot {
                             vn.pitch_offset = n.pitch_offset;
                             s->_notes.push_back(std::move(vn));
                         }
+                        if (s->_selectedNote >= static_cast<int>(s->_notes.size())) {
+                            s->_selectedNote = s->_notes.empty() ? -1 : static_cast<int>(s->_notes.size()) - 1;
+                        }
                         const auto& st = s->_session->last_stats_locked();
                         if (st.total_ms > 0.0) {
                             char b[128];
@@ -576,6 +597,50 @@ struct StudioSnapshot {
     laneH = 128.0f;
     footerH = 26.0f;
     keyW = 58.0f;
+}
+
+- (float)macroSliderWidthForW:(float)W {
+    return std::max(36.0f, std::min(106.0f, (W - 246.0f - 246.0f) / 4.0f - 8.0f));
+}
+
+- (int64_t)snapTicks:(double)rawTicks bypass:(bool)bypass {
+    if (bypass || _snapGrid == 3) {
+        return std::max<int64_t>(0, static_cast<int64_t>(std::llround(rawTicks)));
+    }
+    const int64_t step = (_snapGrid == 0) ? 480 : (_snapGrid == 1 ? 240 : 120);
+    const double snapped = std::round(rawTicks / static_cast<double>(step)) * static_cast<double>(step);
+    return std::max<int64_t>(0, static_cast<int64_t>(std::llround(snapped)));
+}
+
+- (NSRect)expandedPhonemeStripRectForNote:(int)noteIdx W:(float)W H:(float)H {
+    if (noteIdx < 0 || static_cast<size_t>(noteIdx) >= _notes.size()) return NSZeroRect;
+    const auto& vn = _notes[static_cast<size_t>(noteIdx)];
+    if (vn.phonemes.empty()) return NSZeroRect;
+    float headerH, subBarH, laneH, footerH, keyW;
+    [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
+    const float gridTop = headerH + subBarH + 20.0f;
+    const float laneTop = H - footerH - laneH;
+    const float gridH = laneTop - gridTop;
+    const float rowH = gridH / static_cast<float>(_maxMidi - _minMidi + 1);
+    if (vn.raw.midi_note < _minMidi || vn.raw.midi_note > _maxMidi) return NSZeroRect;
+
+    float bStart = static_cast<float>(vn.raw.position_ticks) / 480.0f;
+    float bDur = static_cast<float>(vn.raw.duration_ticks) / 480.0f;
+    float x = keyW + (bStart - _scrollX) * _pxPerBeat;
+    float w = std::max(8.0f, bDur * _pxPerBeat - 2.0f);
+    if (x + w < keyW || x > W) return NSZeroRect;
+
+    float y = gridTop + static_cast<float>(_maxMidi - vn.raw.midi_note) * rowH + 1.5f;
+    float h = std::max(6.0f, rowH - 3.0f);
+    float stripX = std::max(keyW + 2.0f, x);
+    float stripW = std::max(56.0f, (x + w) - stripX);
+    if (stripX + stripW > W - 4.0f) stripW = std::max(24.0f, W - 4.0f - stripX);
+    float stripH = 18.0f;
+    float stripY = y + h + 2.0f;
+    if (stripY + stripH > laneTop - 2.0f) {
+        stripY = std::max(gridTop + 2.0f, y - stripH - 2.0f);
+    }
+    return NSMakeRect(stripX, stripY, stripW, stripH);
 }
 
 - (void)beginInlineEdit:(int)noteIdx rect:(NSRect)r phonemeMode:(bool)phMode {
@@ -1107,6 +1172,26 @@ struct StudioSnapshot {
         [self renderFrame];
         return;
     }
+    // Backspace (51) or Forward Delete (117) deletes the currently selected note
+    if ((event.keyCode == 51 || event.keyCode == 117) && _viewMode == 0 &&
+        _selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
+        [self pushUndoSnapshot];
+        const int delIdx = _selectedNote;
+        _notes.erase(_notes.begin() + delIdx);
+        if (_notes.empty()) {
+            _selectedNote = -1;
+        } else {
+            _selectedNote = std::min(delIdx, static_cast<int>(_notes.size()) - 1);
+        }
+        if (_session) {
+            _session->handle_http_request("POST", "/v1/notes/delete",
+                "{\"id\":" + std::to_string(delIdx) + "}");
+        }
+        _statusBanner = "Note deleted (Auto-Rendering ANE...)";
+        [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
+        [self renderFrame];
+        return;
+    }
     [super keyDown:event];
 }
 
@@ -1177,9 +1262,57 @@ struct StudioSnapshot {
 }
 
 - (void)controlTextDidEndEditing:(NSNotification*)obj {
-    (void)obj;
+    if (!obj || obj.object != _lyricField) return;
     [self commitInlineLyricEdit];
     [self renderFrame];
+}
+
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)commandSelector {
+    (void)textView;
+    if (control != _lyricField) return NO;
+    if (commandSelector == @selector(insertTab:) || commandSelector == @selector(insertBacktab:)) {
+        const int curIdx = _editingNoteIdx;
+        const bool phMode = _editingPhonemes;
+        const int dir = (commandSelector == @selector(insertTab:)) ? 1 : -1;
+        const int nextIdx = curIdx + dir;
+        [self commitInlineLyricEdit];
+        if (nextIdx >= 0 && static_cast<size_t>(nextIdx) < _notes.size()) {
+            _selectedNote = nextIdx;
+            const float W = static_cast<float>(self.bounds.size.width);
+            const float H = static_cast<float>(self.bounds.size.height);
+            float headerH, subBarH, laneH, footerH, keyW;
+            [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
+            const float gridTop = headerH + subBarH + 20.0f;
+            const float laneTop = H - footerH - laneH;
+            const float rowH = (laneTop - gridTop) / static_cast<float>(_maxMidi - _minMidi + 1);
+            const auto& n = _notes[static_cast<size_t>(nextIdx)];
+            float bStart = static_cast<float>(n.raw.position_ticks) / 480.0f;
+            float bDur = static_cast<float>(n.raw.duration_ticks) / 480.0f;
+            float visBeats = std::max(4.0f, (W - keyW) / _pxPerBeat);
+            if (bStart < _scrollX + 0.5f || bStart > _scrollX + visBeats - 2.0f) {
+                _scrollX = std::max(0.0f, bStart - visBeats * 0.25f);
+            }
+            float bx = keyW + (bStart - _scrollX) * _pxPerBeat;
+            float bw = std::max(10.0f, bDur * _pxPerBeat - 2.0f);
+            float by = gridTop + static_cast<float>(_maxMidi - std::clamp(n.raw.midi_note, _minMidi, _maxMidi)) * rowH;
+            [self beginInlineEdit:nextIdx
+                             rect:NSMakeRect(std::clamp(bx, keyW, W - 104.0f), by, std::max(96.0f, bw), std::max(22.0f, rowH))
+                      phonemeMode:phMode];
+        }
+        [self renderFrame];
+        return YES;
+    }
+    if (commandSelector == @selector(cancelOperation:)) {
+        if (_lyricField) {
+            [_lyricField removeFromSuperview];
+            _lyricField = nil;
+        }
+        _editingNoteIdx = -1;
+        _editingPhonemes = false;
+        [self renderFrame];
+        return YES;
+    }
+    return NO;
 }
 
 - (void)paintExprLaneAt:(NSPoint)pt {
@@ -1372,7 +1505,14 @@ struct StudioSnapshot {
         if (pt.x >= 82 && pt.x < 156) { _tool = ToolMode::PitchDraw; [self renderFrame]; return; }
         if (pt.x >= 160 && pt.x < 232){ _tool = ToolMode::LyricEdit; [self renderFrame]; return; }
 
-        // Quality toggle (ULT/LQ/MQ/HQ), Follow Playhead & Zoom (- / +) pills on right of subBar
+        // Snap Grid (1/4, 1/8, 1/16, Off), Quality (ULT/LQ/MQ/HQ), Follow Playhead & Zoom (- / +) pills
+        if (pt.x >= W - 236.0f && pt.x < W - 186.0f) {
+            _snapGrid = (_snapGrid + 1) % 4;
+            static const char* kSnapNames[4] = {"1/4", "1/8", "1/16", "Off"};
+            _statusBanner = std::string("Snap Grid -> ") + kSnapNames[_snapGrid] + " (hold Cmd to bypass)";
+            [self renderFrame];
+            return;
+        }
         if (pt.x >= W - 182.0f && pt.x < W - 138.0f) {
             _renderQuality = (_renderQuality + 1) % 4;
             [self renderFrame];
@@ -1396,7 +1536,7 @@ struct StudioSnapshot {
 
         // 4 interactive Vocal Macro sliders in middle of subBar
         float mx0 = 246.0f;
-        float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
+        float mw = [self macroSliderWidthForW:W];
         for (int i = 0; i < 4; ++i) {
             float x = mx0 + i * (mw + 8.0f);
             if (pt.x >= x && pt.x <= x + mw) {
@@ -1487,23 +1627,42 @@ struct StudioSnapshot {
     const float rowH = gridH / static_cast<float>(nKeys);
 
     if (pt.y >= gridTop && pt.y < laneTop && pt.x >= keyW) {
-        for (int i = 0; i < static_cast<int>(_notes.size()); ++i) {
-            const auto& n = _notes[static_cast<size_t>(i)];
-            float bx = keyW + (static_cast<float>(n.raw.position_ticks) / 480.0f - _scrollX) * _pxPerBeat;
-            float bw = std::max(10.0f, (static_cast<float>(n.raw.duration_ticks) / 480.0f) * _pxPerBeat - 2.0f);
-            float by = gridTop + static_cast<float>(_maxMidi - n.raw.midi_note) * rowH;
-            if (pt.x >= bx && pt.x <= bx + bw && pt.y >= by && pt.y <= by + rowH) {
-                _selectedNote = i;
-                // Check if user clicked on the bottom 7px phoneme strip to drag a phoneme boundary
-                if (pt.y >= by + rowH - 7.0f && n.phonemes.size() >= 2) {
-                    if (_notes[i].phoneme_ratios.size() != n.phonemes.size()) {
-                        _notes[i].phoneme_ratios.assign(n.phonemes.size(), 1.0f / static_cast<float>(n.phonemes.size()));
-                    }
-                    float relX = (static_cast<float>(pt.x) - bx) / bw;
+        // 3a. Hit-test dedicated 18px expanded phoneme timing strip below currently selected note
+        if (_selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
+            NSRect stripR = [self expandedPhonemeStripRectForNote:_selectedNote W:W H:H];
+            if (!NSIsEmptyRect(stripR) &&
+                pt.x >= stripR.origin.x - 4.0f && pt.x <= stripR.origin.x + stripR.size.width + 4.0f &&
+                pt.y >= stripR.origin.y - 2.0f && pt.y <= stripR.origin.y + stripR.size.height + 2.0f) {
+                auto& sn = _notes[static_cast<size_t>(_selectedNote)];
+                if (sn.phoneme_ratios.size() != sn.phonemes.size() && !sn.phonemes.empty()) {
+                    sn.phoneme_ratios.assign(sn.phonemes.size(), 1.0f / static_cast<float>(sn.phonemes.size()));
+                }
+                if (sn.phonemes.size() >= 2) {
                     float acc = 0.0f;
-                    for (size_t s = 0; s + 1 < _notes[i].phoneme_ratios.size(); ++s) {
-                        acc += _notes[i].phoneme_ratios[s];
-                        if (std::fabs(relX - acc) < 0.14f) {
+                    for (size_t s = 0; s + 1 < sn.phoneme_ratios.size(); ++s) {
+                        acc += sn.phoneme_ratios[s];
+                        float sepX = static_cast<float>(stripR.origin.x) + acc * static_cast<float>(stripR.size.width);
+                        if (std::fabs(static_cast<float>(pt.x) - sepX) <= 7.0f) {
+                            if (event.clickCount >= 2) {
+                                // Double-click separator: reset phoneme ratios & hand back to dsdur neural timing
+                                [self pushUndoSnapshot];
+                                sn.phonemes = _phonemizer.lookup_word(sn.raw.lyric);
+                                if (!sn.phonemes.empty()) {
+                                    sn.phoneme_ratios.assign(sn.phonemes.size(), 1.0f / static_cast<float>(sn.phonemes.size()));
+                                } else {
+                                    sn.phoneme_ratios.clear();
+                                }
+                                sn.raw.has_phoneme_override = false;
+                                if (_session) {
+                                    _session->handle_http_request(
+                                        "POST", "/v1/phonemes/reset",
+                                        "{\"id\":" + std::to_string(_selectedNote) + "}");
+                                }
+                                _statusBanner = "Phoneme timing reset -> dsdur neural timing (Auto-Rendering ANE...)";
+                                [self scheduleAutoRenderAroundNote:_selectedNote];
+                                [self renderFrame];
+                                return;
+                            }
                             [self pushUndoSnapshot];
                             _draggingPhonemeSep = static_cast<int>(s);
                             [self renderFrame];
@@ -1511,16 +1670,92 @@ struct StudioSnapshot {
                         }
                     }
                 }
+                // Double-clicking inside a phoneme chip opens the visual phoneme picker
+                if (event.clickCount >= 2 && !sn.phonemes.empty()) {
+                    float relX = std::clamp((static_cast<float>(pt.x) - static_cast<float>(stripR.origin.x)) /
+                                            std::max(1.0f, static_cast<float>(stripR.size.width)), 0.0f, 0.999f);
+                    float acc = 0.0f;
+                    int hitPh = static_cast<int>(sn.phonemes.size()) - 1;
+                    for (size_t p = 0; p < sn.phoneme_ratios.size(); ++p) {
+                        acc += sn.phoneme_ratios[p];
+                        if (relX <= acc) { hitPh = static_cast<int>(p); break; }
+                    }
+                    [self showPhonemePopoverForNote:_selectedNote phonemeIdx:hitPh atPoint:pt];
+                }
+                return;
+            }
+        }
+
+        // 3b. Hit-test notes (Smart Tool in Select mode: left 6px resize, right 6px resize, body move)
+        for (int i = 0; i < static_cast<int>(_notes.size()); ++i) {
+            const auto& n = _notes[static_cast<size_t>(i)];
+            float bx = keyW + (static_cast<float>(n.raw.position_ticks) / 480.0f - _scrollX) * _pxPerBeat;
+            float bw = std::max(10.0f, (static_cast<float>(n.raw.duration_ticks) / 480.0f) * _pxPerBeat - 2.0f);
+            float by = gridTop + static_cast<float>(_maxMidi - n.raw.midi_note) * rowH;
+            if (pt.x >= bx && pt.x <= bx + bw && pt.y >= by && pt.y <= by + rowH) {
+                _selectedNote = i;
                 if (event.clickCount >= 2 || _tool == ToolMode::LyricEdit) {
                     bool phMode = (event.modifierFlags & NSEventModifierFlagShift) != 0;
                     [self beginInlineEdit:i rect:NSMakeRect(bx, by, std::max(96.0f, bw), std::max(22.0f, rowH)) phonemeMode:phMode];
                 } else if (_tool == ToolMode::PitchDraw) {
                     [self pushUndoSnapshot];
                     _draggingPitch = true;
+                } else {
+                    // Smart Tool in Select mode
+                    if (pt.x <= bx + 6.0f && bw >= 12.0f) {
+                        _noteDragMode = 2; // resize left edge
+                    } else if (pt.x >= bx + bw - 6.0f) {
+                        _noteDragMode = 3; // resize right edge
+                    } else {
+                        _noteDragMode = 1; // move note body
+                    }
+                    _dragOrigPosTicks = n.raw.position_ticks;
+                    _dragOrigDurTicks = n.raw.duration_ticks;
+                    _dragOrigMidi = n.raw.midi_note;
+                    _dragStartX = static_cast<float>(pt.x);
+                    _dragStartY = static_cast<float>(pt.y);
+                    _noteDragMoved = false;
                 }
                 [self renderFrame];
                 return;
             }
+        }
+
+        // 3c. Double-click empty piano-roll grid -> create new note ("la", 480 ticks) & select it
+        if (event.clickCount >= 2) {
+            const bool bypassSnap = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
+            const double rawTicks = (static_cast<double>(_scrollX) + (static_cast<double>(pt.x) - keyW) / _pxPerBeat) * 480.0;
+            const int64_t posTicks = [self snapTicks:rawTicks bypass:bypassSnap];
+            const int midi = std::clamp(_maxMidi - static_cast<int>(std::floor((static_cast<float>(pt.y) - gridTop) / rowH)),
+                                        _minMidi, _maxMidi);
+            [self pushUndoSnapshot];
+            VocalNote vn;
+            vn.raw.position_ticks = posTicks;
+            vn.raw.duration_ticks = 480;
+            vn.raw.midi_note = midi;
+            vn.raw.lyric = "la";
+            vn.raw.delivery = kuseu::diffsinger::VocalDelivery::Sing;
+            vn.phonemes = _phonemizer.lookup_word("la");
+            if (!vn.phonemes.empty()) {
+                vn.phoneme_ratios.assign(vn.phonemes.size(), 1.0f / static_cast<float>(vn.phonemes.size()));
+            }
+            vn.vibrato_depth = 0.28f;
+            auto it = std::upper_bound(_notes.begin(), _notes.end(), posTicks,
+                [](int64_t t, const VocalNote& other) { return t < other.raw.position_ticks; });
+            const int newIdx = static_cast<int>(std::distance(_notes.begin(), it));
+            _notes.insert(it, std::move(vn));
+            _selectedNote = newIdx;
+            if (_session) {
+                _session->handle_http_request(
+                    "POST", "/v1/notes/add",
+                    "{\"position_ticks\":" + std::to_string(posTicks) +
+                    ",\"duration_ticks\":480,\"midi\":" + std::to_string(midi) +
+                    ",\"lyric\":\"la\"}");
+            }
+            _statusBanner = "Added note \"la\" (" + midi_name(midi) + ") · Auto-Rendering ANE...";
+            [self scheduleAutoRenderAroundNote:_selectedNote];
+            [self renderFrame];
+            return;
         }
     }
 }
@@ -1567,7 +1802,7 @@ struct StudioSnapshot {
     }
     if (_draggingMacro >= 0) {
         float mx0 = 246.0f;
-        float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
+        float mw = [self macroSliderWidthForW:W];
         float x = mx0 + _draggingMacro * (mw + 8.0f);
         [self syncMacroToVst:_draggingMacro value:(static_cast<float>(pt.x) - x) / mw];
         [self renderFrame];
@@ -1578,12 +1813,46 @@ struct StudioSnapshot {
         auto& ratios = _notes[_selectedNote].phoneme_ratios;
         const size_t s = static_cast<size_t>(_draggingPhonemeSep);
         if (s + 1 < ratios.size()) {
-            float bw = std::max(20.0f, (static_cast<float>(_notes[_selectedNote].raw.duration_ticks) / 480.0f) * _pxPerBeat);
-            float delta = static_cast<float>(event.deltaX) / bw;
+            NSRect stripR = [self expandedPhonemeStripRectForNote:_selectedNote W:W H:H];
+            float stripW = std::max(24.0f, static_cast<float>(stripR.size.width));
+            float delta = static_cast<float>(event.deltaX) / stripW;
             float pairSum = ratios[s] + ratios[s + 1];
             float nextA = std::clamp(ratios[s] + delta, 0.06f, pairSum - 0.06f);
             ratios[s] = nextA;
             ratios[s + 1] = pairSum - nextA;
+            [self renderFrame];
+        }
+    } else if (_noteDragMode > 0 && _selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
+        const bool bypassSnap = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
+        const float dxPx = static_cast<float>(pt.x) - _dragStartX;
+        const float dyPx = static_cast<float>(pt.y) - _dragStartY;
+        if (!_noteDragMoved && (std::fabs(dxPx) > 2.0f || std::fabs(dyPx) > 2.0f)) {
+            [self pushUndoSnapshot];
+            _noteDragMoved = true;
+        }
+        if (_noteDragMoved) {
+            float headerH, subBarH, laneH, footerH, keyW;
+            [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
+            const float gridTop = headerH + subBarH + 20.0f;
+            const float laneTop = H - footerH - laneH;
+            const float rowH = std::max(1.0f, (laneTop - gridTop) / static_cast<float>(_maxMidi - _minMidi + 1));
+            const double dTicks = (static_cast<double>(dxPx) / static_cast<double>(_pxPerBeat)) * 480.0;
+            auto& vn = _notes[static_cast<size_t>(_selectedNote)];
+            if (_noteDragMode == 1) {
+                vn.raw.position_ticks = [self snapTicks:(static_cast<double>(_dragOrigPosTicks) + dTicks) bypass:bypassSnap];
+                int dMidi = static_cast<int>(std::lround(-dyPx / rowH));
+                vn.raw.midi_note = std::clamp(_dragOrigMidi + dMidi, _minMidi, _maxMidi);
+            } else if (_noteDragMode == 2) {
+                const int64_t origEnd = _dragOrigPosTicks + _dragOrigDurTicks;
+                int64_t newPos = [self snapTicks:(static_cast<double>(_dragOrigPosTicks) + dTicks) bypass:bypassSnap];
+                newPos = std::clamp<int64_t>(newPos, 0, origEnd - 120);
+                vn.raw.position_ticks = newPos;
+                vn.raw.duration_ticks = std::max<int64_t>(120, origEnd - newPos);
+            } else if (_noteDragMode == 3) {
+                const int64_t origEnd = _dragOrigPosTicks + _dragOrigDurTicks;
+                int64_t newEnd = [self snapTicks:(static_cast<double>(origEnd) + dTicks) bypass:bypassSnap];
+                vn.raw.duration_ticks = std::max<int64_t>(120, newEnd - _dragOrigPosTicks);
+            }
             [self renderFrame];
         }
     } else if (_draggingPitch && _selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
@@ -1607,17 +1876,36 @@ struct StudioSnapshot {
             "{\"id\":" + std::to_string(_selectedNote) + ",\"ratios\":[" + arr + "]}");
         _statusBanner = "Phoneme timing updated (Auto-Rendering ANE...)";
         [self scheduleAutoRenderAroundNote:_selectedNote];
+    } else if (_noteDragMode > 0 && _noteDragMoved && _selectedNote >= 0 &&
+               static_cast<size_t>(_selectedNote) < _notes.size()) {
+        const auto& vn = _notes[static_cast<size_t>(_selectedNote)];
+        if (_session) {
+            _session->handle_http_request(
+                "POST", "/v1/notes/update",
+                "{\"id\":" + std::to_string(_selectedNote) +
+                ",\"position_ticks\":" + std::to_string(vn.raw.position_ticks) +
+                ",\"duration_ticks\":" + std::to_string(vn.raw.duration_ticks) +
+                ",\"midi\":" + std::to_string(vn.raw.midi_note) + "}");
+        }
+        _statusBanner = "Note updated (Auto-Rendering ANE...)";
+        [self scheduleAutoRenderAroundNote:_selectedNote];
     } else if (_draggingLane || _draggingPitch || _draggingTimbreCursor || _draggingTimbrePitch || _draggingPaletteXY || _draggingPaletteHue) {
         [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
     }
+    const bool needsClearRedraw = (_draggingPhonemeSep >= 0);
     _draggingLane = false;
     _draggingPitch = false;
     _draggingPhonemeSep = -1;
     _draggingMacro = -1;
+    _noteDragMode = 0;
+    _noteDragMoved = false;
     _draggingTimbreCursor = false;
     _draggingTimbrePitch = false;
     _draggingPaletteXY = false;
     _draggingPaletteHue = false;
+    if (needsClearRedraw) {
+        [self renderFrame];
+    }
 }
 
 - (void)scrollWheel:(NSEvent*)event {
@@ -2101,7 +2389,7 @@ struct StudioSnapshot {
         {0.58f, 0.92f, 0.42f}, // Voicing (lime)
     };
     float mx0 = 246.0f;
-    float mw = std::min(106.0f, (W - mx0 - 196.0f) / 4.0f - 8.0f);
+    float mw = [self macroSliderWidthForW:W];
     for (int i = 0; i < 4; ++i) {
         float x = mx0 + i * (mw + 8.0f);
         push_bevel_rect(x, headerH + 5, mw, 24, 0.068f, 0.075f, 0.095f, 1.0f);
@@ -2114,7 +2402,14 @@ struct StudioSnapshot {
         push_rect(thumbX, headerH + 20, 3.0f, 8.0f, 0.96f, 0.98f, 1.0f, 0.95f);
     }
 
-    // Quality (ULT/LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills with anodized bezels
+    // Snap Grid (1/4, 1/8, 1/16, Off) + Quality (ULT/LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills
+    push_bevel_rect(W - 236.0f, headerH + 5, 50.0f, 24.0f,
+                    _snapGrid == 3 ? 0.125f : 0.11f,
+                    _snapGrid == 3 ? 0.135f : 0.22f,
+                    _snapGrid == 3 ? 0.165f : 0.36f, 1.0f,
+                    _snapGrid == 3 ? 0.24f : 0.36f,
+                    _snapGrid == 3 ? 0.26f : 0.64f,
+                    _snapGrid == 3 ? 0.32f : 0.96f, 0.72f);
     push_bevel_rect(W - 182.0f, headerH + 5, 44.0f, 24.0f,
                     _renderQuality == 0 ? 0.08f : (_renderQuality == 3 ? 0.09f : 0.22f),
                     _renderQuality == 0 ? 0.26f : (_renderQuality == 3 ? 0.26f : 0.18f),
@@ -2156,6 +2451,75 @@ struct StudioSnapshot {
                   bar ? 0.26f : 0.15f, bar ? 0.32f : 0.18f, bar ? 0.44f : 0.24f, 1.0f);
     }
 
+    // 4.5 Translucent Cyan Waveform Backdrop on Piano Roll (rendered ANE PCM or note-synced energy envelope)
+    {
+        const float gridW = std::max(1.0f, W - keyW);
+        const float waveCenterY = gridTop + gridH * 0.52f;
+        const float maxWaveAmp = gridH * 0.32f;
+        const int numCols = std::clamp(static_cast<int>(gridW / 3.0f), 40, 420);
+        const float colStep = gridW / static_cast<float>(numCols);
+        const float barW = std::max(1.2f, colStep - 1.0f);
+
+        // Faint 0dB centerline
+        push_rect(keyW, waveCenterY, gridW, 0.8f, 0.22f, 0.74f, 0.94f, 0.08f);
+
+        bool drewRealPcm = false;
+        if (_session && _session->timeline().phrase_count() > 0) {
+            const double secPerBeat = 60.0 / std::max(10.0, _bpm);
+            const double tStart = static_cast<double>(_scrollX) * secPerBeat;
+            const double tSpan = std::max(0.02, (static_cast<double>(gridW) / static_cast<double>(_pxPerBeat)) * secPerBeat);
+            constexpr int kSub = 4;
+            const int totalSamples = numCols * kSub;
+            const double sampleRate = std::clamp(static_cast<double>(totalSamples) / tSpan, 200.0, 8000.0);
+            std::vector<float> waveBuf(static_cast<size_t>(totalSamples), 0.0f);
+            _session->timeline().mix_into_seconds(tStart, sampleRate, waveBuf.data(), nullptr, totalSamples, 1.0f);
+            float maxAbs = 0.0f;
+            for (float v : waveBuf) maxAbs = std::max(maxAbs, std::fabs(v));
+            if (maxAbs > 1e-4f) {
+                drewRealPcm = true;
+                const float norm = 1.0f / std::max(0.25f, maxAbs);
+                for (int c = 0; c < numCols; ++c) {
+                    float peak = 0.0f;
+                    for (int k = 0; k < kSub; ++k) {
+                        peak = std::max(peak, std::fabs(waveBuf[static_cast<size_t>(c * kSub + k)]));
+                    }
+                    const float amp = std::clamp(peak * norm, 0.0f, 1.0f);
+                    if (amp > 0.015f) {
+                        const float x = keyW + static_cast<float>(c) * colStep;
+                        const float halfH = amp * maxWaveAmp;
+                        push_rect(x, waveCenterY - halfH, barW, halfH * 2.0f, 0.20f, 0.78f, 0.96f, 0.13f);
+                        push_rect(x, waveCenterY - halfH * 0.55f, barW, halfH * 1.10f, 0.36f, 0.90f, 1.0f, 0.09f);
+                    }
+                }
+            }
+        }
+        if (!drewRealPcm && !_notes.empty()) {
+            for (int c = 0; c < numCols; ++c) {
+                const float x = keyW + static_cast<float>(c) * colStep;
+                const float beat = _scrollX + (x + barW * 0.5f - keyW) / _pxPerBeat;
+                float env = 0.0f;
+                for (const auto& vn : _notes) {
+                    const float bStart = static_cast<float>(vn.raw.position_ticks) / 480.0f;
+                    const float bDur = std::max(0.05f, static_cast<float>(vn.raw.duration_ticks) / 480.0f);
+                    if (beat >= bStart && beat <= bStart + bDur) {
+                        const float u = (beat - bStart) / bDur;
+                        const float att = std::min(1.0f, u / 0.12f);
+                        const float rel = std::min(1.0f, (1.0f - u) / 0.16f);
+                        const float mod = 0.60f + 0.24f * std::sin(beat * 26.0f + static_cast<float>(vn.raw.midi_note) * 0.65f)
+                                        + 0.16f * std::cos(beat * 61.0f);
+                        env = std::max(env, att * rel * mod * 0.72f);
+                        break;
+                    }
+                }
+                if (env > 0.02f) {
+                    const float halfH = env * maxWaveAmp;
+                    push_rect(x, waveCenterY - halfH, barW, halfH * 2.0f, 0.20f, 0.78f, 0.96f, 0.11f);
+                    push_rect(x, waveCenterY - halfH * 0.52f, barW, halfH * 1.04f, 0.36f, 0.90f, 1.0f, 0.08f);
+                }
+            }
+        }
+    }
+
     // 5. Vocal Notes + Phoneme Strips + Continuous F0 Pitch & Vibrato Curve
     float prevEndX = -1.0f, prevEndY = -1.0f;
     for (int i = 0; i < static_cast<int>(_notes.size()); ++i) {
@@ -2184,6 +2548,11 @@ struct StudioSnapshot {
             push_rect(cx, y, cw, h, nr, ng, nb, 0.88f);
             // Top glossy accent
             push_rect(cx, y, cw, 2.0f, sel ? 0.75f : 0.42f, 0.92f, 1.0f, 1.0f);
+            // Subtle Smart Tool resize edge handles on selected note in Select mode
+            if (sel && _tool == ToolMode::Select && cw >= 12.0f) {
+                push_rect(cx, y + 2.0f, 2.0f, std::max(2.0f, h - 6.0f), 0.92f, 0.97f, 1.0f, 0.78f);
+                push_rect(cx + cw - 2.0f, y + 2.0f, 2.0f, std::max(2.0f, h - 6.0f), 0.92f, 0.97f, 1.0f, 0.78f);
+            }
 
             // Phoneme color strip along the bottom of the note (proportional to duration_ratio!)
             if (!vn.phonemes.empty()) {
@@ -2224,6 +2593,69 @@ struct StudioSnapshot {
             lx = px; ly = py;
         }
         prevEndX = lx; prevEndY = ly;
+    }
+
+    // 5.5 Dedicated 18px Expanded Phoneme Timing Strip below Selected Note + Live ms Tooltip
+    NSString* activePhonemeTooltip = nil;
+    CGRect tooltipRect = CGRectZero;
+    if (_selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
+        const auto& sn = _notes[static_cast<size_t>(_selectedNote)];
+        NSRect stripR = [self expandedPhonemeStripRectForNote:_selectedNote W:W H:H];
+        if (!NSIsEmptyRect(stripR) && !sn.phonemes.empty()) {
+            const float sx = static_cast<float>(stripR.origin.x);
+            const float sy = static_cast<float>(stripR.origin.y);
+            const float sw = static_cast<float>(stripR.size.width);
+            const float sh = static_cast<float>(stripR.size.height);
+            // Dark anodized frame around the 18px strip
+            push_bevel_rect(sx - 1.0f, sy - 1.0f, sw + 2.0f, sh + 2.0f,
+                            0.055f, 0.068f, 0.095f, 0.96f,
+                            0.42f, 0.76f, 1.0f, 0.85f);
+            float curX = sx;
+            float dragSepX = sx + sw * 0.5f;
+            for (size_t p = 0; p < sn.phonemes.size(); ++p) {
+                float frac = (sn.phoneme_ratios.size() == sn.phonemes.size())
+                                 ? sn.phoneme_ratios[p]
+                                 : (1.0f / static_cast<float>(sn.phonemes.size()));
+                float pw = sw * frac;
+                bool vow = is_vowel_phoneme(sn.phonemes[p]);
+                // Vowel = gold, Consonant = teal
+                push_rect(curX + 1.0f, sy + 1.0f, std::max(2.0f, pw - 2.0f), sh - 2.0f,
+                          vow ? 0.95f : 0.18f, vow ? 0.70f : 0.76f, vow ? 0.22f : 0.74f, 0.94f);
+                push_rect(curX + 1.0f, sy + 1.0f, std::max(2.0f, pw - 2.0f), 2.0f,
+                          vow ? 1.0f : 0.42f, vow ? 0.86f : 0.94f, vow ? 0.48f : 0.92f, 0.95f);
+                if (p + 1 < sn.phonemes.size()) {
+                    float sepX = curX + pw;
+                    bool isDrag = (_draggingPhonemeSep == static_cast<int>(p));
+                    if (isDrag) dragSepX = sepX;
+                    // Clear vertical drag handle between phonemes
+                    push_rect(sepX - 2.0f, sy, 4.0f, sh, 0.04f, 0.05f, 0.08f, 0.95f);
+                    push_rect(sepX - (isDrag ? 1.5f : 1.0f), sy + 1.0f, isDrag ? 3.0f : 2.0f, sh - 2.0f,
+                              isDrag ? 1.0f : 0.94f, isDrag ? 0.90f : 0.97f, isDrag ? 0.36f : 1.0f, 1.0f);
+                }
+                curX += pw;
+            }
+            // Live floating millisecond tooltip while dragging a phoneme boundary
+            if (_draggingPhonemeSep >= 0) {
+                const size_t s = static_cast<size_t>(_draggingPhonemeSep);
+                if (s + 1 < sn.phonemes.size() && sn.phoneme_ratios.size() == sn.phonemes.size()) {
+                    const double noteMs = (static_cast<double>(sn.raw.duration_ticks) / 480.0) * (60000.0 / std::max(10.0, _bpm));
+                    const int msA = static_cast<int>(std::lround(noteMs * sn.phoneme_ratios[s]));
+                    const int msB = static_cast<int>(std::lround(noteMs * sn.phoneme_ratios[s + 1]));
+                    activePhonemeTooltip = [NSString stringWithFormat:@"%s: %dms  |  %s: %dms",
+                                            sn.phonemes[s].c_str(), msA,
+                                            sn.phonemes[s + 1].c_str(), msB];
+                    const float tipW = std::max(168.0f, static_cast<float>([activePhonemeTooltip length]) * 6.2f + 18.0f);
+                    const float tipH = 20.0f;
+                    const float noteY = gridTop + static_cast<float>(_maxMidi - sn.raw.midi_note) * rowH;
+                    const float tipX = std::clamp(dragSepX - tipW * 0.5f, keyW + 4.0f, W - tipW - 4.0f);
+                    const float tipY = std::max(gridTop + 2.0f, noteY - tipH - 6.0f);
+                    tooltipRect = CGRectMake(tipX, tipY, tipW, tipH);
+                    push_bevel_rect(tipX, tipY, tipW, tipH,
+                                    0.06f, 0.08f, 0.13f, 0.96f,
+                                    0.98f, 0.78f, 0.28f, 0.95f);
+                }
+            }
+        }
     }
 
     // 6. Bottom Vocal Expression Lane Deck (Tension / Breathiness / Dynamics / Gender)
@@ -2372,10 +2804,11 @@ struct StudioSnapshot {
     NSString* dawSuffix = _dawConnected
         ? (_dawPlaying ? @"  ·  DAW SYNC ▶" : @"  ·  DAW SYNC")
         : @"";
+    const float subTitleW = (W >= 920.0f) ? 402.0f : std::max(240.0f, W - 395.0f);
     add_txt([NSString stringWithFormat:@"%@ ▾  ·  %@%@  ·  %.1f BPM%@",
              [NSString stringWithUTF8String:_activeVoiceColor.c_str()],
              [NSString stringWithUTF8String:_projectName.c_str()], dirtyDot, _bpm, dawSuffix],
-            CGRectMake(48, 26, std::max(260.0f, W - 395.0f), 15), 10,
+            CGRectMake(48, 26, subTitleW, 15), 10,
             _dawPlaying ? [NSColor colorWithRed:0.45 green:0.95 blue:0.78 alpha:1.0]
                         : [NSColor colorWithWhite:0.72 alpha:1.0], NO);
     add_txt(_autoRendering ? @"ANE M6 · Auto-Rendering..." : @"ANE M6 · 7.09 TFLOPS · 131x RT",
@@ -2416,7 +2849,11 @@ struct StudioSnapshot {
                 [NSColor colorWithRed:0.62 green:0.78 blue:0.94 alpha:0.88], YES);
     }
 
-    // Quality (ULT/LQ/MQ/HQ), Follow & Zoom labels
+    // Snap Grid (1/4, 1/8, 1/16, Off), Quality (ULT/LQ/MQ/HQ), Follow & Zoom labels
+    NSArray<NSString*>* snapLabels = @[@"1/4", @"1/8", @"1/16", @"Off"];
+    add_txt(snapLabels[_snapGrid % 4], CGRectMake(W - 226.0f, headerH + 10, 34, 14), 10,
+            _snapGrid == 3 ? [NSColor colorWithWhite:0.65 alpha:1.0]
+                           : [NSColor colorWithRed:0.48 green:0.86 blue:1.0 alpha:1.0], YES);
     NSArray<NSString*>* qLabels = @[@"ULT", @"LQ", @"MQ", @"HQ"];
     add_txt(qLabels[_renderQuality % 4], CGRectMake(W - 172.0f, headerH + 10, 30, 14), 10,
             _renderQuality == 0 ? [NSColor colorWithRed:0.38 green:0.90 blue:1.0 alpha:1.0]
@@ -2451,6 +2888,9 @@ struct StudioSnapshot {
     }
 
     // Lyrics & phoneme chips on visible notes
+    NSRect selStripR = (_selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size())
+                           ? [self expandedPhonemeStripRectForNote:_selectedNote W:W H:H]
+                           : NSZeroRect;
     for (int i = 0; i < static_cast<int>(_notes.size()); ++i) {
         const auto& vn = _notes[static_cast<size_t>(i)];
         float x = keyW + (static_cast<float>(vn.raw.position_ticks) / 480.0f - _scrollX) * _pxPerBeat;
@@ -2460,21 +2900,58 @@ struct StudioSnapshot {
         float y = gridTop + static_cast<float>(_maxMidi - vn.raw.midi_note) * rowH;
 
         if (!vn.raw.lyric.empty()) {
-            CGFloat lyrFont = (w < 34.0f) ? 8.8 : 10.2;
-            add_txt([NSString stringWithUTF8String:vn.raw.lyric.c_str()],
-                    CGRectMake(x + 2, y + 2, std::max(20.0f, w - 2.0f), 14), lyrFont, [NSColor whiteColor], YES);
-        }
-        // Compact phoneme readout right below the note when selected or wide enough
-        if (i == _selectedNote || w >= 42.0f) {
-            std::string phLine;
-            for (size_t p = 0; p < vn.phonemes.size(); ++p) {
-                auto sl = vn.phonemes[p].find('/');
-                if (p > 0) phLine += " ";
-                phLine += (sl != std::string::npos) ? vn.phonemes[p].substr(sl + 1) : vn.phonemes[p];
+            CGRect lyrRect = CGRectMake(x + 2, y + 2, std::max(20.0f, w - 2.0f), 14);
+            if (i == _selectedNote || NSIsEmptyRect(selStripR) || !CGRectIntersectsRect(lyrRect, NSRectToCGRect(selStripR))) {
+                CGFloat lyrFont = (w < 34.0f) ? 8.8 : 10.2;
+                add_txt([NSString stringWithUTF8String:vn.raw.lyric.c_str()],
+                        lyrRect, lyrFont, [NSColor whiteColor], YES);
             }
-            add_txt([NSString stringWithUTF8String:phLine.c_str()],
-                    CGRectMake(x + 4, y + rowH + 1, std::max(44.0f, w + 10.0f), 12),
-                    8.5, [NSColor colorWithRed:0.96 green:0.78 blue:0.38 alpha:0.92], NO);
+        }
+        // Compact phoneme readout right below wide non-selected notes (selected note uses 18px interactive strip)
+        if (i != _selectedNote && w >= 42.0f) {
+            CGRect phRect = CGRectMake(x + 4, y + rowH + 1, std::max(44.0f, w + 10.0f), 12);
+            if (NSIsEmptyRect(selStripR) || !CGRectIntersectsRect(phRect, NSRectToCGRect(selStripR))) {
+                std::string phLine;
+                for (size_t p = 0; p < vn.phonemes.size(); ++p) {
+                    auto sl = vn.phonemes[p].find('/');
+                    if (p > 0) phLine += " ";
+                    phLine += (sl != std::string::npos) ? vn.phonemes[p].substr(sl + 1) : vn.phonemes[p];
+                }
+                add_txt([NSString stringWithUTF8String:phLine.c_str()],
+                        phRect,
+                        8.5, [NSColor colorWithRed:0.96 green:0.78 blue:0.38 alpha:0.92], NO);
+            }
+        }
+    }
+
+    // Selected note 18px expanded phoneme timing strip labels + live ms tooltip
+    if (_selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
+        const auto& sn = _notes[static_cast<size_t>(_selectedNote)];
+        NSRect stripR = [self expandedPhonemeStripRectForNote:_selectedNote W:W H:H];
+        if (!NSIsEmptyRect(stripR) && !sn.phonemes.empty()) {
+            float curX = static_cast<float>(stripR.origin.x);
+            const float sy = static_cast<float>(stripR.origin.y);
+            const float sw = static_cast<float>(stripR.size.width);
+            for (size_t p = 0; p < sn.phonemes.size(); ++p) {
+                float frac = (sn.phoneme_ratios.size() == sn.phonemes.size())
+                                 ? sn.phoneme_ratios[p]
+                                 : (1.0f / static_cast<float>(sn.phonemes.size()));
+                float pw = sw * frac;
+                if (pw >= 12.0f) {
+                    auto sl = sn.phonemes[p].find('/');
+                    std::string core = (sl != std::string::npos) ? sn.phonemes[p].substr(sl + 1) : sn.phonemes[p];
+                    add_txt([NSString stringWithUTF8String:core.c_str()],
+                            CGRectMake(curX + 3.0f, sy + 3.0f, std::max(10.0f, pw - 5.0f), 13.0f),
+                            9.5, [NSColor colorWithRed:0.05 green:0.06 blue:0.08 alpha:1.0], YES);
+                }
+                curX += pw;
+            }
+        }
+        if (activePhonemeTooltip && !CGRectIsEmpty(tooltipRect)) {
+            add_txt(activePhonemeTooltip,
+                    CGRectMake(tooltipRect.origin.x + 8.0f, tooltipRect.origin.y + 4.0f,
+                               tooltipRect.size.width - 12.0f, 14.0f),
+                    9.5, [NSColor colorWithRed:1.0 green:0.90 blue:0.52 alpha:1.0], YES);
         }
     }
 

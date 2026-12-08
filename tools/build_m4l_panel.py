@@ -3,12 +3,12 @@
     ableton/ku-seu-panel.amxd
 
 Matches Ableton Live 12/13 EQ Eight & Compressor aesthetics (492 x 169 px):
-  - Left   : 4 cyan-arc live.dial knobs (Tension, Breath, Growl, Falsetto) + Pitch numbox
+  - Left   : 4 cyan-arc live.dial knobs (Tension, Breath, Growl, Falsetto) + Pitch & Port numboxes
   - Center : Dark #1C1C1C visualizer panel with live stereo meter, ANE telemetry,
-             lyric/phoneme readout + 5 cyan/amber preset pills (Belt/Legato/Breath/Growl/Fals)
-  - Right  : ANE Direct amber toggle, LQ/MQ/HQ mode selector, Render ANE button & Voicing dial
+             lyric/phoneme readout + 5 cyan preset pills (Pre Belt/Pre Legato/Pre Breath/Pre Growl/Pre Fals)
+  - Right  : ANE Direct amber toggle, LQ/MQ/HQ mode selector, Render ANE & Sync MIDI buttons, Voicing dial
   - Audio  : Zero-latency stereo pass-through (plugin~ -> plugout~) + live.meter~
-  - Control: Talks directly to ku-seu.vst3 embedded HTTP/JSON API (127.0.0.1:59990) via maxurl
+  - Control: Talks directly to ku-seu.vst3 embedded HTTP/JSON API (127.0.0.1:<Port>, 59990-59999) via maxurl
 """
 
 from __future__ import annotations
@@ -67,7 +67,11 @@ def make_button(
     is_toggle: bool = False,
     amber: bool = False,
     init: int = 0,
+    shortname: str | None = None,
+    longname: str | None = None,
 ) -> dict:
+    p_short = shortname or label
+    p_long = longname or label
     box = {
         "id": obj_id,
         "maxclass": "live.text",
@@ -84,8 +88,8 @@ def make_button(
         "varname": f"btn_{obj_id}",
         "saved_attribute_attributes": {
             "valueof": {
-                "parameter_longname": label,
-                "parameter_shortname": label,
+                "parameter_longname": p_long,
+                "parameter_shortname": p_short,
                 "parameter_type": 2,
                 "parameter_enum": ["Off", "On"],
                 "parameter_initial_enable": 1,
@@ -134,22 +138,74 @@ def build_patcher() -> dict:
     add_line("obj-in", 0, "obj-out", 0)
     add_line("obj-in", 1, "obj-out", 1)
 
-    # 2. Left column: 4 Ableton cyan-arc live.dial knobs + Pitch numbox
+    def add_post_bridge(
+        trigger_id: str,
+        key: str,
+        endpoint: str,
+        json_body: str,
+        x: float,
+        y: float,
+    ) -> None:
+        """Wire trigger_id -> zl reg (port-aware URL) -> message -> obj-url."""
+        fmt_id = f"fmt-{key}"
+        reg_id = f"reg-{key}"
+        msg_id = f"msg-{key}"
+        boxes.append({
+            "box": {
+                "id": fmt_id,
+                "maxclass": "newobj",
+                "text": f"sprintf symout http://127.0.0.1:%ld{endpoint}",
+                "numinlets": 1,
+                "numoutlets": 1,
+                "outlettype": [""],
+                "patching_rect": [x, y, 220.0, 22.0],
+            }
+        })
+        boxes.append({
+            "box": {
+                "id": reg_id,
+                "maxclass": "newobj",
+                "text": f"zl reg http://127.0.0.1:59990{endpoint}",
+                "numinlets": 2,
+                "numoutlets": 2,
+                "outlettype": ["", ""],
+                "patching_rect": [x, y + 28.0, 220.0, 22.0],
+            }
+        })
+        msg_text = f"post $1 {json_body}" if json_body else "post $1"
+        boxes.append({
+            "box": {
+                "id": msg_id,
+                "maxclass": "message",
+                "text": msg_text,
+                "numinlets": 2,
+                "numoutlets": 1,
+                "outlettype": [""],
+                "patching_rect": [x, y + 56.0, 260.0, 22.0],
+            }
+        })
+        add_line("num-port", 0, fmt_id, 0)
+        add_line(fmt_id, 0, reg_id, 1)
+        add_line(trigger_id, 0, reg_id, 0)
+        add_line(reg_id, 0, msg_id, 0)
+        add_line(msg_id, 0, "obj-url", 0)
+
+    # 2. Left column: 4 Ableton cyan-arc live.dial knobs + Pitch & Port numboxes
     boxes.append(make_dial("dial-tension", "Tension", "Vocal Tension", [6.0, 6.0, 46.0, 48.0], [100.0, 20.0, 44.0, 48.0], -100.0, 100.0, 0.0, 5))
     boxes.append(make_dial("dial-breath", "Breath", "Breathiness", [56.0, 6.0, 46.0, 48.0], [150.0, 20.0, 44.0, 48.0], -100.0, 100.0, 0.0, 5))
-    boxes.append(make_dial("dial-growl", "Growl", "Vocal Growl", [6.0, 60.0, 46.0, 48.0], [200.0, 20.0, 44.0, 48.0], 0.0, 100.0, 0.0, 5))
-    boxes.append(make_dial("dial-falsetto", "Falsetto", "Falsetto", [56.0, 60.0, 46.0, 48.0], [250.0, 20.0, 44.0, 48.0], 0.0, 100.0, 0.0, 5))
+    boxes.append(make_dial("dial-growl", "Growl", "Vocal Growl", [6.0, 58.0, 46.0, 48.0], [200.0, 20.0, 44.0, 48.0], 0.0, 100.0, 0.0, 5))
+    boxes.append(make_dial("dial-falsetto", "Falsetto", "Falsetto", [56.0, 58.0, 46.0, 48.0], [250.0, 20.0, 44.0, 48.0], 0.0, 100.0, 0.0, 5))
 
     boxes.append({
         "box": {
             "id": "lbl-pitch",
             "maxclass": "live.comment",
-            "text": "Pitch Shift",
+            "text": "Pitch",
             "numinlets": 1,
             "numoutlets": 0,
-            "patching_rect": [100.0, 80.0, 60.0, 18.0],
+            "patching_rect": [100.0, 80.0, 48.0, 18.0],
             "presentation": 1,
-            "presentation_rect": [8.0, 118.0, 94.0, 16.0],
+            "presentation_rect": [6.0, 114.0, 42.0, 16.0],
             "textjustification": 1,
         }
     })
@@ -163,7 +219,7 @@ def build_patcher() -> dict:
             "parameter_enable": 1,
             "patching_rect": [100.0, 100.0, 56.0, 15.0],
             "presentation": 1,
-            "presentation_rect": [14.0, 136.0, 82.0, 18.0],
+            "presentation_rect": [6.0, 132.0, 42.0, 18.0],
             "varname": "pitch_shift",
             "saved_attribute_attributes": {
                 "valueof": {
@@ -176,6 +232,45 @@ def build_patcher() -> dict:
                     "parameter_initial": [0.0],
                     "parameter_unitstyle": 9,
                     "parameter_units": "st",
+                }
+            },
+        }
+    })
+    boxes.append({
+        "box": {
+            "id": "lbl-port",
+            "maxclass": "live.comment",
+            "text": "Port",
+            "numinlets": 1,
+            "numoutlets": 0,
+            "patching_rect": [164.0, 80.0, 48.0, 18.0],
+            "presentation": 1,
+            "presentation_rect": [52.0, 114.0, 52.0, 16.0],
+            "textjustification": 1,
+        }
+    })
+    boxes.append({
+        "box": {
+            "id": "num-port",
+            "maxclass": "live.numbox",
+            "numinlets": 1,
+            "numoutlets": 2,
+            "outlettype": ["", "float"],
+            "parameter_enable": 1,
+            "patching_rect": [164.0, 100.0, 62.0, 15.0],
+            "presentation": 1,
+            "presentation_rect": [52.0, 132.0, 52.0, 18.0],
+            "varname": "instance_port",
+            "saved_attribute_attributes": {
+                "valueof": {
+                    "parameter_longname": "Instance Port",
+                    "parameter_shortname": "Port",
+                    "parameter_type": 1,
+                    "parameter_mmin": 59990.0,
+                    "parameter_mmax": 59999.0,
+                    "parameter_initial_enable": 1,
+                    "parameter_initial": [59990.0],
+                    "parameter_unitstyle": 0,
                 }
             },
         }
@@ -275,32 +370,38 @@ def build_patcher() -> dict:
     add_line("obj-in", 1, "meter-out", 1)
 
     # 5 EQ-Eight-style preset pills directly below the dark screen
+    # Distinct parameter shortnames/longnames so zero duplicates exist with the dials
     presets = [
-        ("p-belt", "Belt", "belting"),
-        ("p-leg", "Legato", "legato"),
-        ("p-brth", "Breath", "breathy"),
-        ("p-grwl", "Growl", "growl"),
-        ("p-fals", "Fals", "falsetto"),
+        ("p-belt", "Belt", "Pre Belt", "Preset Belt", "belting"),
+        ("p-leg", "Legato", "Pre Legato", "Preset Legato", "legato"),
+        ("p-brth", "Breath", "Pre Breath", "Preset Breath", "breathy"),
+        ("p-grwl", "Growl", "Pre Growl", "Preset Growl", "growl"),
+        ("p-fals", "Fals", "Pre Fals", "Preset Falsetto", "falsetto"),
     ]
-    for idx, (pid, lbl, pkey) in enumerate(presets):
+    for idx, (pid, lbl, shortn, longn, pkey) in enumerate(presets):
         px = 110.0 + idx * 56.0
-        boxes.append(make_button(pid, lbl, [px, 136.0, 52.0, 22.0], [100.0 + idx * 70.0, 180.0, 54.0, 20.0], is_toggle=False, amber=False))
-        msg_id = f"msg-{pid}"
-        boxes.append({
-            "box": {
-                "id": msg_id,
-                "maxclass": "message",
-                "text": f'post http://127.0.0.1:59990/v1/phonemes/preset {{"id":0,"preset":"{pkey}"}}',
-                "numinlets": 2,
-                "numoutlets": 1,
-                "outlettype": [""],
-                "patching_rect": [100.0 + idx * 70.0, 215.0, 260.0, 22.0],
-            }
-        })
-        add_line(pid, 0, msg_id, 0)
-        add_line(msg_id, 0, "obj-url", 0)
+        boxes.append(
+            make_button(
+                pid,
+                lbl,
+                [px, 136.0, 52.0, 22.0],
+                [100.0 + idx * 70.0, 180.0, 54.0, 20.0],
+                is_toggle=False,
+                amber=False,
+                shortname=shortn,
+                longname=longn,
+            )
+        )
+        add_post_bridge(
+            pid,
+            pid,
+            "/v1/phonemes/preset",
+            f'{{"id":0,"preset":"{pkey}"}}',
+            100.0 + idx * 140.0,
+            215.0,
+        )
 
-    # 4. Right Column: ANE Direct amber pill, LQ/MQ/HQ mode tab, Render ANE button, Voicing dial
+    # 4. Right Column: ANE Direct amber pill, LQ/MQ/HQ mode tab, Render ANE & Sync MIDI buttons, Voicing dial
     boxes.append(make_button("btn-ane", "ANE Direct", [394.0, 8.0, 90.0, 20.0], [500.0, 20.0, 80.0, 20.0], is_toggle=True, amber=True, init=1))
     boxes.append({
         "box": {
@@ -314,7 +415,7 @@ def build_patcher() -> dict:
             "parameter_enable": 1,
             "patching_rect": [500.0, 50.0, 90.0, 20.0],
             "presentation": 1,
-            "presentation_rect": [394.0, 34.0, 90.0, 22.0],
+            "presentation_rect": [394.0, 32.0, 90.0, 20.0],
             "varname": "render_quality",
             "saved_attribute_attributes": {
                 "valueof": {
@@ -329,21 +430,11 @@ def build_patcher() -> dict:
             },
         }
     })
-    boxes.append(make_button("btn-render", "Render ANE", [394.0, 62.0, 90.0, 24.0], [500.0, 80.0, 84.0, 22.0], is_toggle=False, amber=True))
-    boxes.append(make_dial("dial-voicing", "Voicing", "Vocal Voicing", [416.0, 96.0, 46.0, 48.0], [500.0, 115.0, 44.0, 48.0], 0.0, 100.0, 100.0, 5))
+    boxes.append(make_button("btn-render", "Render ANE", [394.0, 56.0, 90.0, 22.0], [500.0, 80.0, 84.0, 22.0], is_toggle=False, amber=True))
+    boxes.append(make_button("btn-sync-midi", "Sync MIDI", [394.0, 82.0, 90.0, 22.0], [590.0, 80.0, 84.0, 22.0], is_toggle=False, amber=False))
+    boxes.append(make_dial("dial-voicing", "Voicing", "Vocal Voicing", [416.0, 108.0, 46.0, 48.0], [500.0, 115.0, 44.0, 48.0], 0.0, 100.0, 100.0, 5))
 
-    # HTTP bridge via Max built-in maxurl
-    boxes.append({
-        "box": {
-            "id": "msg-render",
-            "maxclass": "message",
-            "text": 'post http://127.0.0.1:59990/v1/render {"start_note":0,"count":16,"quality":"hq"}',
-            "numinlets": 2,
-            "numoutlets": 1,
-            "outlettype": [""],
-            "patching_rect": [500.0, 215.0, 310.0, 22.0],
-        }
-    })
+    # HTTP bridge via Max built-in maxurl (port-aware for multi-track Ableton sets)
     boxes.append({
         "box": {
             "id": "obj-url",
@@ -352,18 +443,50 @@ def build_patcher() -> dict:
             "numinlets": 1,
             "numoutlets": 2,
             "outlettype": ["dictionary", ""],
-            "patching_rect": [320.0, 265.0, 52.0, 22.0],
+            "patching_rect": [320.0, 320.0, 52.0, 22.0],
         }
     })
-    add_line("btn-render", 0, "msg-render", 0)
-    add_line("msg-render", 0, "obj-url", 0)
+    add_post_bridge(
+        "btn-render",
+        "render",
+        "/v1/render",
+        '{"start_note":0,"count":16,"quality":"hq"}',
+        820.0,
+        215.0,
+    )
+    add_post_bridge(
+        "btn-sync-midi",
+        "sync-midi",
+        "/v1/notes/sync_midi",
+        "{}",
+        1100.0,
+        215.0,
+    )
+
+    # Validate 100% unique Ableton Live parameter shortnames, longnames, and varnames
+    seen_short: set[str] = set()
+    seen_long: set[str] = set()
+    seen_var: set[str] = set()
+    for entry in boxes:
+        b = entry["box"]
+        if b.get("parameter_enable") == 1:
+            vof = b["saved_attribute_attributes"]["valueof"]
+            sn = vof["parameter_shortname"]
+            ln = vof["parameter_longname"]
+            vn = b["varname"]
+            assert sn not in seen_short, f"Duplicate parameter_shortname: {sn}"
+            assert ln not in seen_long, f"Duplicate parameter_longname: {ln}"
+            assert vn not in seen_var, f"Duplicate varname: {vn}"
+            seen_short.add(sn)
+            seen_long.add(ln)
+            seen_var.add(vn)
 
     return {
         "patcher": {
             "fileversion": 1,
             "appversion": {"major": 9, "minor": 0, "revision": 0, "architecture": "arm64", "modernui": 1},
             "classnamespace": "box",
-            "rect": [100.0, 100.0, 860.0, 340.0],
+            "rect": [100.0, 100.0, 1380.0, 380.0],
             "openinpresentation": 1,
             "devicewidth": 492.0,
             "description": "ku-seu Ableton-native Vocal Control & ANE Monitor Panel (492x169)",

@@ -10,11 +10,17 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 
 namespace kuseu::agent {
@@ -63,6 +69,335 @@ int json_get_int(const std::string& body, const std::string& key, int def = 0) {
     return std::atoi(body.c_str() + colon + 1);
 }
 
+int64_t json_get_int64(const std::string& body, const std::string& key, int64_t def = 0) {
+    auto pos = body.find("\"" + key + "\"");
+    if (pos == std::string::npos) return def;
+    auto colon = body.find(':', pos + key.size() + 2);
+    if (colon == std::string::npos) return def;
+    return std::strtoll(body.c_str() + colon + 1, nullptr, 10);
+}
+
+bool json_has_key(const std::string& body, const std::string& key) {
+    return body.find("\"" + key + "\"") != std::string::npos;
+}
+
+// Lightweight self-contained JSON DOM + recursive-descent parser (handles nested notes/phonemes & escapes).
+struct JsonValue {
+    enum class Type { Null, Bool, Number, String, Array, Object };
+    Type type = Type::Null;
+    bool bval = false;
+    double nval = 0.0;
+    int64_t ival = 0;
+    std::string sval;
+    std::vector<JsonValue> arr;
+    std::map<std::string, JsonValue> obj;
+
+    const JsonValue* get(const std::string& k) const {
+        if (type != Type::Object) return nullptr;
+        auto it = obj.find(k);
+        return (it != obj.end()) ? &it->second : nullptr;
+    }
+    std::string as_string(const std::string& def = "") const {
+        return (type == Type::String) ? sval : def;
+    }
+    double as_double(double def = 0.0) const {
+        return (type == Type::Number) ? nval : def;
+    }
+    int64_t as_int64(int64_t def = 0) const {
+        return (type == Type::Number) ? ival : def;
+    }
+    bool as_bool(bool def = false) const {
+        return (type == Type::Bool) ? bval : def;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(const std::string& src) : s_(src) {}
+
+    bool parse(JsonValue& out) {
+        skip_ws();
+        if (!parse_value(out)) return false;
+        skip_ws();
+        return pos_ == s_.size();
+    }
+
+private:
+    const std::string& s_;
+    size_t pos_ = 0;
+    int depth_ = 0;
+
+    void skip_ws() {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    }
+
+    bool parse_value(JsonValue& out) {
+        if (depth_ > 32) return false;
+        skip_ws();
+        if (pos_ >= s_.size()) return false;
+        char c = s_[pos_];
+        if (c == '{') return parse_object(out);
+        if (c == '[') return parse_array(out);
+        if (c == '"') {
+            out.type = JsonValue::Type::String;
+            return parse_string(out.sval);
+        }
+        if (c == 't' && s_.compare(pos_, 4, "true") == 0) {
+            pos_ += 4;
+            out.type = JsonValue::Type::Bool;
+            out.bval = true;
+            return true;
+        }
+        if (c == 'f' && s_.compare(pos_, 5, "false") == 0) {
+            pos_ += 5;
+            out.type = JsonValue::Type::Bool;
+            out.bval = false;
+            return true;
+        }
+        if (c == 'n' && s_.compare(pos_, 4, "null") == 0) {
+            pos_ += 4;
+            out.type = JsonValue::Type::Null;
+            return true;
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            return parse_number(out);
+        }
+        return false;
+    }
+
+    bool parse_string(std::string& out) {
+        if (pos_ >= s_.size() || s_[pos_] != '"') return false;
+        ++pos_;
+        out.clear();
+        while (pos_ < s_.size()) {
+            char c = s_[pos_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos_ >= s_.size()) return false;
+                char esc = s_[pos_++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > s_.size()) return false;
+                        unsigned code = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char h = s_[pos_++];
+                            code <<= 4;
+                            if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
+                            else return false;
+                        }
+                        if (code < 0x80) {
+                            out.push_back(static_cast<char>(code));
+                        } else if (code < 0x800) {
+                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        }
+                        break;
+                    }
+                    default: out.push_back(esc); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_number(JsonValue& out) {
+        const char* start = s_.c_str() + pos_;
+        char* end_d = nullptr;
+        double dv = std::strtod(start, &end_d);
+        if (end_d == start) return false;
+        char* end_i = nullptr;
+        int64_t iv = std::strtoll(start, &end_i, 10);
+        out.type = JsonValue::Type::Number;
+        out.nval = dv;
+        out.ival = (end_i == end_d) ? iv : static_cast<int64_t>(std::llround(dv));
+        pos_ = static_cast<size_t>(end_d - s_.c_str());
+        return true;
+    }
+
+    bool parse_array(JsonValue& out) {
+        ++pos_; // skip '['
+        ++depth_;
+        out.type = JsonValue::Type::Array;
+        out.arr.clear();
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == ']') {
+            ++pos_;
+            --depth_;
+            return true;
+        }
+        while (pos_ < s_.size()) {
+            JsonValue elem;
+            if (!parse_value(elem)) { --depth_; return false; }
+            out.arr.push_back(std::move(elem));
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (pos_ < s_.size() && s_[pos_] == ']') {
+                ++pos_;
+                --depth_;
+                return true;
+            }
+            --depth_;
+            return false;
+        }
+        --depth_;
+        return false;
+    }
+
+    bool parse_object(JsonValue& out) {
+        ++pos_; // skip '{'
+        ++depth_;
+        out.type = JsonValue::Type::Object;
+        out.obj.clear();
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == '}') {
+            ++pos_;
+            --depth_;
+            return true;
+        }
+        while (pos_ < s_.size()) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key)) { --depth_; return false; }
+            skip_ws();
+            if (pos_ >= s_.size() || s_[pos_] != ':') { --depth_; return false; }
+            ++pos_;
+            JsonValue val;
+            if (!parse_value(val)) { --depth_; return false; }
+            out.obj[std::move(key)] = std::move(val);
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (pos_ < s_.size() && s_[pos_] == '}') {
+                ++pos_;
+                --depth_;
+                return true;
+            }
+            --depth_;
+            return false;
+        }
+        --depth_;
+        return false;
+    }
+};
+
+std::mutex& instances_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+void update_instances_registry(uint16_t port, bool add, const std::string& project_name) {
+    if (port == 0) return;
+    try {
+        const char* home = std::getenv("HOME");
+        if (!home || !*home) return;
+        namespace fs = std::filesystem;
+        const fs::path cache_dir = fs::path(home) / ".cache/ku-seu";
+        std::error_code ec;
+        fs::create_directories(cache_dir, ec);
+        const fs::path reg_path = cache_dir / "instances.json";
+
+        std::lock_guard<std::mutex> lk(instances_registry_mutex());
+
+        struct InstanceEntry {
+            uint16_t port = 0;
+            int64_t pid = 0;
+            std::string project;
+        };
+        std::vector<InstanceEntry> entries;
+
+        if (fs::exists(reg_path, ec)) {
+            std::ifstream ifs(reg_path);
+            if (ifs) {
+                std::ostringstream buf;
+                buf << ifs.rdbuf();
+                JsonValue root;
+                JsonParser parser(buf.str());
+                if (parser.parse(root)) {
+                    if (const auto* arr = root.get("instances"); arr && arr->type == JsonValue::Type::Array) {
+                        for (const auto& item : arr->arr) {
+                            if (item.type != JsonValue::Type::Object) continue;
+                            const auto* pv = item.get("port");
+                            const auto* pidv = item.get("pid");
+                            if (!pv || pv->type != JsonValue::Type::Number) continue;
+                            int64_t p_i = pv->as_int64(0);
+                            int64_t pid_i = pidv ? pidv->as_int64(0) : 0;
+                            if (p_i <= 0 || p_i > 65535) continue;
+                            // Prune entries belonging to dead processes
+                            if (pid_i > 0 && ::kill(static_cast<pid_t>(pid_i), 0) != 0 && errno == ESRCH) {
+                                continue;
+                            }
+                            std::string proj = item.get("project") ? item.get("project")->as_string() : "";
+                            entries.push_back({static_cast<uint16_t>(p_i), pid_i, std::move(proj)});
+                        }
+                    }
+                }
+            }
+        }
+
+        const int64_t my_pid = static_cast<int64_t>(::getpid());
+        entries.erase(
+            std::remove_if(entries.begin(), entries.end(), [&](const InstanceEntry& e) {
+                return e.port == port && (e.pid == my_pid || add);
+            }),
+            entries.end());
+
+        if (add) {
+            entries.push_back({port, my_pid, project_name});
+        }
+
+        std::sort(entries.begin(), entries.end(), [](const InstanceEntry& a, const InstanceEntry& b) {
+            return a.port < b.port;
+        });
+
+        std::ostringstream ss;
+        ss << "{\"instances\":[";
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "{\"port\":" << entries[i].port
+               << ",\"pid\":" << entries[i].pid
+               << ",\"project\":\"" << json_escape(entries[i].project) << "\"}";
+        }
+        ss << "]}";
+
+        const fs::path tmp_path = cache_dir / ("instances.json.tmp." + std::to_string(my_pid));
+        {
+            std::ofstream ofs(tmp_path, std::ios::trunc);
+            if (!ofs) return;
+            ofs << ss.str();
+        }
+        fs::rename(tmp_path, reg_path, ec);
+        if (ec) {
+            // Fallback direct write if rename failed
+            std::ofstream ofs(reg_path, std::ios::trunc);
+            if (ofs) ofs << ss.str();
+            fs::remove(tmp_path, ec);
+        }
+    } catch (...) {
+        // Never allow registry I/O errors to disrupt audio/server lifecycle
+    }
+}
+
 double json_get_double(const std::string& body, const std::string& key, double def = 0.0) {
     auto pos = body.find("\"" + key + "\"");
     if (pos == std::string::npos) return def;
@@ -90,6 +425,8 @@ std::string note_to_json(const diffsinger::UstxNote& n) {
     std::ostringstream ss;
     ss << "{"
        << "\"id\":" << n.id
+       << ",\"position_ticks\":" << n.position_ticks
+       << ",\"duration_ticks\":" << n.duration_ticks
        << ",\"beat\":" << (static_cast<double>(n.position_ticks) / 480.0)
        << ",\"duration_beats\":" << (static_cast<double>(n.duration_ticks) / 480.0)
        << ",\"midi\":" << n.midi_note
@@ -131,6 +468,141 @@ bool VocalSession::init(const std::filesystem::path& voicebank_dir,
     }
     revision_.fetch_add(1, std::memory_order_release);
     return ok;
+}
+
+std::string VocalSession::serialize_project_state() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::ostringstream ss;
+    ss << std::setprecision(7);
+    ss << "{\"version\":4"
+       << ",\"name\":\"" << json_escape(project_.name) << "\""
+       << ",\"singer\":\"" << json_escape(project_.singer) << "\""
+       << ",\"bpm\":" << project_.bpm
+       << ",\"default_lang\":\"" << json_escape(project_.default_lang) << "\""
+       << ",\"notes\":[";
+    for (size_t i = 0; i < project_.notes.size(); ++i) {
+        const auto& n = project_.notes[i];
+        if (i > 0) ss << ",";
+        ss << "{"
+           << "\"position_ticks\":" << n.position_ticks
+           << ",\"duration_ticks\":" << n.duration_ticks
+           << ",\"midi_note\":" << n.midi_note
+           << ",\"lyric\":\"" << json_escape(n.lyric) << "\""
+           << ",\"lang\":\"" << json_escape(n.lang) << "\""
+           << ",\"has_phoneme_override\":" << (n.has_phoneme_override ? "true" : "false")
+           << ",\"phonemes\":[";
+        for (size_t p = 0; p < n.phonemes.size(); ++p) {
+            if (p > 0) ss << ",";
+            ss << "{\"symbol\":\"" << json_escape(n.phonemes[p].symbol) << "\""
+               << ",\"duration_ratio\":" << n.phonemes[p].duration_ratio
+               << ",\"is_vowel\":" << (n.phonemes[p].is_vowel ? "true" : "false") << "}";
+        }
+        ss << "]"
+           << ",\"delivery\":" << static_cast<int>(n.delivery)
+           << ",\"tension\":" << n.tension
+           << ",\"breathiness\":" << n.breathiness
+           << ",\"vibrato_depth\":" << n.vibrato_depth
+           << ",\"pitch_offset\":" << n.pitch_offset
+           << "}";
+    }
+    ss << "]}";
+    return ss.str();
+}
+
+bool VocalSession::restore_project_state(const std::string& json) {
+    if (json.empty()) return false;
+    JsonValue root;
+    JsonParser parser(json);
+    if (!parser.parse(root) || root.type != JsonValue::Type::Object) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (const auto* v = root.get("name"); v && v->type == JsonValue::Type::String) {
+        project_.name = v->sval;
+    }
+    if (const auto* v = root.get("singer"); v && v->type == JsonValue::Type::String && !v->sval.empty()) {
+        project_.singer = v->sval;
+    }
+    if (const auto* v = root.get("bpm"); v && v->type == JsonValue::Type::Number && v->nval > 0.0) {
+        project_.bpm = v->nval;
+    }
+    if (const auto* v = root.get("default_lang"); v && v->type == JsonValue::Type::String && !v->sval.empty()) {
+        project_.default_lang = v->sval;
+    }
+
+    if (const auto* notes_v = root.get("notes"); notes_v && notes_v->type == JsonValue::Type::Array) {
+        project_.notes.clear();
+        project_.notes.reserve(notes_v->arr.size());
+        bool needs_rephonemize = false;
+        for (size_t i = 0; i < notes_v->arr.size(); ++i) {
+            const auto& nv = notes_v->arr[i];
+            if (nv.type != JsonValue::Type::Object) continue;
+            diffsinger::UstxNote n{};
+            n.id = static_cast<int>(project_.notes.size());
+            if (const auto* v = nv.get("position_ticks")) n.position_ticks = std::max<int64_t>(0, v->as_int64(0));
+            if (const auto* v = nv.get("duration_ticks")) n.duration_ticks = std::max<int64_t>(1, v->as_int64(480));
+            if (const auto* v = nv.get("midi_note")) {
+                n.midi_note = std::clamp(static_cast<int>(v->as_int64(60)), 0, 127);
+            } else if (const auto* vm = nv.get("midi")) {
+                n.midi_note = std::clamp(static_cast<int>(vm->as_int64(60)), 0, 127);
+            }
+            if (const auto* v = nv.get("lyric")) n.lyric = v->as_string();
+            if (const auto* v = nv.get("lang"); v && v->type == JsonValue::Type::String && !v->sval.empty()) {
+                n.lang = v->sval;
+            } else {
+                n.lang = project_.default_lang;
+            }
+            if (const auto* v = nv.get("has_phoneme_override")) n.has_phoneme_override = v->as_bool(false);
+            if (const auto* v = nv.get("delivery")) {
+                if (v->type == JsonValue::Type::Number) {
+                    int d = static_cast<int>(v->as_int64(0));
+                    if (d == 1) n.delivery = diffsinger::VocalDelivery::Rap;
+                    else if (d == 2) n.delivery = diffsinger::VocalDelivery::Spoken;
+                    else n.delivery = diffsinger::VocalDelivery::Sing;
+                } else if (v->type == JsonValue::Type::String) {
+                    if (v->sval == "rap") n.delivery = diffsinger::VocalDelivery::Rap;
+                    else if (v->sval == "spoken") n.delivery = diffsinger::VocalDelivery::Spoken;
+                    else n.delivery = diffsinger::VocalDelivery::Sing;
+                }
+            }
+            if (const auto* v = nv.get("tension")) n.tension = static_cast<float>(v->as_double(0.0));
+            if (const auto* v = nv.get("breathiness")) n.breathiness = static_cast<float>(v->as_double(0.0));
+            if (const auto* v = nv.get("vibrato_depth")) n.vibrato_depth = static_cast<float>(v->as_double(0.25));
+            if (const auto* v = nv.get("pitch_offset")) n.pitch_offset = static_cast<float>(v->as_double(0.0));
+
+            if (const auto* phs = nv.get("phonemes"); phs && phs->type == JsonValue::Type::Array) {
+                n.phonemes.reserve(phs->arr.size());
+                for (const auto& pv : phs->arr) {
+                    if (pv.type != JsonValue::Type::Object) continue;
+                    diffsinger::PhonemeSlot slot{};
+                    if (const auto* sv = pv.get("symbol")) slot.symbol = sv->as_string();
+                    if (const auto* rv = pv.get("duration_ratio")) {
+                        slot.duration_ratio = static_cast<float>(rv->as_double(0.0));
+                    } else if (const auto* r2 = pv.get("ratio")) {
+                        slot.duration_ratio = static_cast<float>(r2->as_double(0.0));
+                    }
+                    if (const auto* iv = pv.get("is_vowel"); iv && iv->type == JsonValue::Type::Bool) {
+                        slot.is_vowel = iv->bval;
+                    } else {
+                        slot.is_vowel = diffsinger::DictionaryPhonemizer::is_vowel(slot.symbol);
+                    }
+                    n.phonemes.push_back(std::move(slot));
+                }
+            }
+            if (!n.has_phoneme_override && n.phonemes.empty()) {
+                needs_rephonemize = true;
+            }
+            project_.notes.push_back(std::move(n));
+        }
+        if (needs_rephonemize && engine_.phonemizer().vocab_size() > 0) {
+            engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        }
+    }
+
+    synth_params_.bpm = project_.bpm;
+    revision_.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 std::string VocalSession::handle_http_request(const std::string& method,
@@ -275,6 +747,86 @@ std::string VocalSession::handle_http_request(const std::string& method,
         auto& n = project_.notes[static_cast<size_t>(id)];
         n.lyric = lyric;
         n.has_phoneme_override = false;
+        engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/notes/add") {
+        int64_t pos_ticks = std::max<int64_t>(0, json_get_int64(body, "position_ticks", 0));
+        int64_t dur_ticks = std::max<int64_t>(30, json_get_int64(body, "duration_ticks", 480));
+        int midi = json_has_key(body, "midi") ? json_get_int(body, "midi", 60)
+                                              : json_get_int(body, "midi_note", 60);
+        std::string lyric = json_get_string(body, "lyric", "la");
+        if (lyric.empty()) lyric = "la";
+
+        diffsinger::UstxNote n{};
+        n.position_ticks = pos_ticks;
+        n.duration_ticks = dur_ticks;
+        n.midi_note = std::clamp(midi, 0, 127);
+        n.lyric = lyric;
+        n.lang = project_.default_lang;
+        n.has_phoneme_override = false;
+
+        // Insert in chronological order by position_ticks
+        auto ins = std::upper_bound(
+            project_.notes.begin(), project_.notes.end(), n.position_ticks,
+            [](int64_t t, const diffsinger::UstxNote& existing) { return t < existing.position_ticks; });
+        const size_t idx = static_cast<size_t>(std::distance(project_.notes.begin(), ins));
+        project_.notes.insert(ins, std::move(n));
+        for (size_t i = 0; i < project_.notes.size(); ++i) {
+            project_.notes[i].id = static_cast<int>(i);
+        }
+        engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        revision_.fetch_add(1, std::memory_order_release);
+        return "{\"ok\":true,\"id\":" + std::to_string(idx) +
+               ",\"total\":" + std::to_string(project_.notes.size()) +
+               ",\"note\":" + note_to_json(project_.notes[idx]) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/notes/update") {
+        int id = json_get_int(body, "id", -1);
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        if (json_has_key(body, "position_ticks")) {
+            n.position_ticks = std::max<int64_t>(0, json_get_int64(body, "position_ticks", n.position_ticks));
+        }
+        if (json_has_key(body, "duration_ticks")) {
+            n.duration_ticks = std::max<int64_t>(30, json_get_int64(body, "duration_ticks", n.duration_ticks));
+        }
+        if (json_has_key(body, "midi")) {
+            n.midi_note = std::clamp(json_get_int(body, "midi", n.midi_note), 0, 127);
+        } else if (json_has_key(body, "midi_note")) {
+            n.midi_note = std::clamp(json_get_int(body, "midi_note", n.midi_note), 0, 127);
+        }
+        revision_.fetch_add(1, std::memory_order_release);
+        return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/notes/delete") {
+        int id = json_get_int(body, "id", -1);
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        project_.notes.erase(project_.notes.begin() + static_cast<ptrdiff_t>(id));
+        for (size_t i = 0; i < project_.notes.size(); ++i) {
+            project_.notes[i].id = static_cast<int>(i);
+        }
+        revision_.fetch_add(1, std::memory_order_release);
+        return "{\"ok\":true,\"deleted_id\":" + std::to_string(id) +
+               ",\"total\":" + std::to_string(project_.notes.size()) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/phonemes/reset") {
+        int id = json_get_int(body, "id", -1);
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        n.has_phoneme_override = false;
+        n.phonemes.clear();
         engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
         revision_.fetch_add(1, std::memory_order_release);
         return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
@@ -814,37 +1366,59 @@ AgentHttpServer::~AgentHttpServer() {
 }
 
 bool AgentHttpServer::start() {
-    if (running_.load()) return true;
+    if (running_.load(std::memory_order_acquire)) return true;
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) return false;
+    constexpr uint16_t kMaxProbeOffsets = 10; // probe port_ .. port_ + 9
+    int bound_fd = -1;
+    uint16_t chosen_port = 0;
 
-    int opt = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    for (uint16_t offset = 0; offset < kMaxProbeOffsets; ++offset) {
+        const uint32_t cand_u32 = static_cast<uint32_t>(port_) + offset;
+        if (cand_u32 > 65535u) break;
+        const uint16_t cand = static_cast<uint16_t>(cand_u32);
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port_);
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
 
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+        int opt = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(cand);
+
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+            ::listen(fd, 16) == 0) {
+            bound_fd = fd;
+            chosen_port = cand;
+            break;
+        }
+        ::close(fd);
+    }
+
+    if (bound_fd < 0) {
         return false;
     }
-    if (::listen(listen_fd_, 16) < 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        return false;
-    }
 
+    listen_fd_ = bound_fd;
+    bound_port_.store(chosen_port, std::memory_order_release);
     running_.store(true, std::memory_order_release);
+
+    std::string proj_name;
+    if (session_) {
+        std::lock_guard<std::mutex> lk(session_->mutex());
+        proj_name = session_->project_locked().name;
+    }
+    update_instances_registry(chosen_port, true, proj_name);
+
     worker_ = std::thread(&AgentHttpServer::serve_loop, this);
     return true;
 }
 
 void AgentHttpServer::stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    const uint16_t old_port = bound_port_.exchange(0, std::memory_order_acq_rel);
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
         ::close(listen_fd_);
@@ -852,6 +1426,9 @@ void AgentHttpServer::stop() {
     }
     if (worker_.joinable()) {
         worker_.join();
+    }
+    if (old_port != 0) {
+        update_instances_registry(old_port, false, "");
     }
 }
 

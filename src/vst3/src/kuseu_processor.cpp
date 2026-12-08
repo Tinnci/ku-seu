@@ -35,11 +35,13 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
     addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
     addEventInput(STR16("MIDI In"), 16);
 
-    // Start embedded Agentic HTTP/JSON Server (59990 for stable, 59991 for dev channel)
+    // Start embedded Agentic HTTP/JSON Server (auto-probes port..port+9 for multi-instance DAW tracks)
     agent_server_ = std::make_unique<agent::AgentHttpServer>(session_, KUSEU_DEFAULT_AGENT_PORT);
     agent_server_->start();
+    const uint16_t actual_port = agent_server_->bound_port() ? agent_server_->bound_port()
+                                                             : static_cast<uint16_t>(KUSEU_DEFAULT_AGENT_PORT);
     KUSEU_LOG_KV(Info, "vst3", "processor_init", "ku-seu VST3 initialized", 0,
-                 "\"agent_port\":" + std::to_string(KUSEU_DEFAULT_AGENT_PORT));
+                 "\"agent_port\":" + std::to_string(actual_port));
 
     // Non-blocking background initialization of Chiaki voicebank + ANE vocoder + initial phrase render
     ane_worker_ = std::thread([this]() {
@@ -297,7 +299,7 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
 tresult PLUGIN_API KuSeuProcessor::getState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
-    streamer.writeInt32(3); // state version 3 (adds growl, falsetto, voicing)
+    streamer.writeInt32(4); // state version 4 (v3 params + self-contained JSON project state)
     streamer.writeFloat(gain_);
     streamer.writeFloat(expression_);
     streamer.writeFloat(breathiness_);
@@ -308,30 +310,11 @@ tresult PLUGIN_API KuSeuProcessor::getState(IBStream* state) {
     streamer.writeFloat(falsetto_);
     streamer.writeFloat(voicing_);
 
-    if (session_) {
-        std::lock_guard<std::mutex> lk(session_->mutex());
-        const auto& proj = session_->project_locked();
-        streamer.writeStr8(proj.name.c_str());
-        streamer.writeStr8(proj.singer.c_str());
-        streamer.writeStr8(proj.default_lang.c_str());
-        streamer.writeStr8(KUSEU_VERSION_STRING);
-        streamer.writeDouble(proj.bpm);
-        streamer.writeInt32(static_cast<int32>(proj.notes.size()));
-        for (const auto& n : proj.notes) {
-            streamer.writeInt64(n.position_ticks);
-            streamer.writeInt64(n.duration_ticks);
-            streamer.writeInt32(n.midi_note);
-            streamer.writeFloat(n.pitch_offset);
-            streamer.writeFloat(n.tension);
-            streamer.writeFloat(n.breathiness);
-            streamer.writeInt32(n.has_phoneme_override ? 1 : 0);
-            streamer.writeStr8(n.lyric.c_str());
-            streamer.writeInt32(static_cast<int32>(n.phonemes.size()));
-            for (const auto& ph : n.phonemes) {
-                streamer.writeStr8(ph.symbol.c_str());
-                streamer.writeFloat(ph.duration_ratio);
-            }
-        }
+    const std::string json_state = session_ ? session_->serialize_project_state() : std::string{};
+    const uint32 state_len = static_cast<uint32>(json_state.size());
+    streamer.writeInt32u(state_len);
+    if (state_len > 0) {
+        streamer.writeRaw(json_state.data(), static_cast<TSize>(state_len));
     }
     return kResultOk;
 }
@@ -340,7 +323,7 @@ tresult PLUGIN_API KuSeuProcessor::setState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
     int32 ver = 0;
-    if (!streamer.readInt32(ver) || (ver < 1 || ver > 3)) return kResultFalse;
+    if (!streamer.readInt32(ver) || (ver < 1 || ver > 4)) return kResultFalse;
     streamer.readFloat(gain_);
     streamer.readFloat(expression_);
     streamer.readFloat(breathiness_);
@@ -353,47 +336,69 @@ tresult PLUGIN_API KuSeuProcessor::setState(IBStream* state) {
         streamer.readFloat(voicing_);
     }
 
+    // Keep atomic mirrors in sync with restored DAW parameters
+    p_breath_.store(breathiness_, std::memory_order_relaxed);
+    p_tension_.store(tension_, std::memory_order_relaxed);
+    p_pitch_.store(pitch_shift_, std::memory_order_relaxed);
+    p_steps_.store(diffusion_steps_, std::memory_order_relaxed);
+    p_growl_.store(growl_, std::memory_order_relaxed);
+    p_falsetto_.store(falsetto_, std::memory_order_relaxed);
+    p_voicing_.store(voicing_, std::memory_order_relaxed);
+
     if (session_) {
-        std::string saved_name, saved_singer, saved_lang;
-        if (ver >= 2) {
-            if (char* s = streamer.readStr8()) { saved_name = s; delete[] s; }
-            if (char* s = streamer.readStr8()) { saved_singer = s; delete[] s; }
-            if (char* s = streamer.readStr8()) { saved_lang = s; delete[] s; }
-            if (char* s = streamer.readStr8()) { delete[] s; } // saved build version
-        }
-        double bpm = 135.0;
-        int32 n_notes = 0;
-        if (streamer.readDouble(bpm) && streamer.readInt32(n_notes) && n_notes >= 0 && n_notes < 10000) {
-            std::lock_guard<std::mutex> lk(session_->mutex());
-            auto& proj = session_->project_locked();
-            if (!saved_name.empty()) proj.name = std::move(saved_name);
-            if (!saved_singer.empty()) proj.singer = std::move(saved_singer);
-            if (!saved_lang.empty()) proj.default_lang = std::move(saved_lang);
-            proj.bpm = bpm;
-            proj.notes.clear();
-            proj.notes.reserve(static_cast<size_t>(n_notes));
-            for (int32 i = 0; i < n_notes; ++i) {
-                diffsinger::UstxNote n{};
-                n.id = i;
-                int32 ov = 0, n_ph = 0;
-                streamer.readInt64(n.position_ticks);
-                streamer.readInt64(n.duration_ticks);
-                streamer.readInt32(n.midi_note);
-                streamer.readFloat(n.pitch_offset);
-                streamer.readFloat(n.tension);
-                streamer.readFloat(n.breathiness);
-                streamer.readInt32(ov);
-                n.has_phoneme_override = (ov != 0);
-                if (char* lyr = streamer.readStr8()) { n.lyric = lyr; delete[] lyr; }
-                streamer.readInt32(n_ph);
-                for (int32 p = 0; p < n_ph && p < 32; ++p) {
-                    diffsinger::PhonemeSlot slot{};
-                    if (char* sym = streamer.readStr8()) { slot.symbol = sym; delete[] sym; }
-                    streamer.readFloat(slot.duration_ratio);
-                    slot.is_vowel = diffsinger::DictionaryPhonemizer::is_vowel(slot.symbol);
-                    n.phonemes.push_back(std::move(slot));
+        if (ver >= 4) {
+            constexpr uint32 kMaxStateBytes = 4u * 1024u * 1024u; // 4 MB sanity limit
+            uint32 state_len = 0;
+            if (streamer.readInt32u(state_len) && state_len > 0 && state_len <= kMaxStateBytes) {
+                std::string payload(state_len, '\0');
+                const TSize got = streamer.readRaw(payload.data(), static_cast<TSize>(state_len));
+                if (got == static_cast<TSize>(state_len)) {
+                    session_->restore_project_state(payload);
                 }
-                proj.notes.push_back(std::move(n));
+            }
+        } else {
+            // Backward compatibility for v1 / v2 / v3 binary state streams
+            std::string saved_name, saved_singer, saved_lang;
+            if (ver >= 2) {
+                if (char* s = streamer.readStr8()) { saved_name = s; delete[] s; }
+                if (char* s = streamer.readStr8()) { saved_singer = s; delete[] s; }
+                if (char* s = streamer.readStr8()) { saved_lang = s; delete[] s; }
+                if (char* s = streamer.readStr8()) { delete[] s; } // saved build version
+            }
+            double bpm = 135.0;
+            int32 n_notes = 0;
+            if (streamer.readDouble(bpm) && streamer.readInt32(n_notes) && n_notes >= 0 && n_notes < 10000) {
+                std::lock_guard<std::mutex> lk(session_->mutex());
+                auto& proj = session_->project_locked();
+                if (!saved_name.empty()) proj.name = std::move(saved_name);
+                if (!saved_singer.empty()) proj.singer = std::move(saved_singer);
+                if (!saved_lang.empty()) proj.default_lang = std::move(saved_lang);
+                proj.bpm = bpm;
+                proj.notes.clear();
+                proj.notes.reserve(static_cast<size_t>(n_notes));
+                for (int32 i = 0; i < n_notes; ++i) {
+                    diffsinger::UstxNote n{};
+                    n.id = i;
+                    int32 ov = 0, n_ph = 0;
+                    streamer.readInt64(n.position_ticks);
+                    streamer.readInt64(n.duration_ticks);
+                    streamer.readInt32(n.midi_note);
+                    streamer.readFloat(n.pitch_offset);
+                    streamer.readFloat(n.tension);
+                    streamer.readFloat(n.breathiness);
+                    streamer.readInt32(ov);
+                    n.has_phoneme_override = (ov != 0);
+                    if (char* lyr = streamer.readStr8()) { n.lyric = lyr; delete[] lyr; }
+                    streamer.readInt32(n_ph);
+                    for (int32 p = 0; p < n_ph && p < 32; ++p) {
+                        diffsinger::PhonemeSlot slot{};
+                        if (char* sym = streamer.readStr8()) { slot.symbol = sym; delete[] sym; }
+                        streamer.readFloat(slot.duration_ratio);
+                        slot.is_vowel = diffsinger::DictionaryPhonemizer::is_vowel(slot.symbol);
+                        n.phonemes.push_back(std::move(slot));
+                    }
+                    proj.notes.push_back(std::move(n));
+                }
             }
         }
     }

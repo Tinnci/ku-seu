@@ -76,8 +76,9 @@ tresult PLUGIN_API KuSeuController::setComponentState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
     int32 version = 0;
-    if (!streamer.readInt32(version) || version < 1) return kResultOk;
+    if (!streamer.readInt32(version) || version < 1 || version > 4) return kResultOk;
 
+    // v1..v4 share the same leading parameter block; v4 appends JSON project state (handled by Processor).
     float gain = 0.85f, expr = 1.0f, breath = 0.0f, tension = 0.0f, pitch = 0.0f;
     int32 steps = 20;
     if (streamer.readFloat(gain)) setParamNormalized(kParamGain, std::clamp<double>(gain, 0.0, 1.0));
