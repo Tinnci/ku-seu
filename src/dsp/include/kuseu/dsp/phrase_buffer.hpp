@@ -88,7 +88,9 @@ private:
 // and real-time VST3 IAudioProcessor::process() audio thread (zero locks on audio thread).
 struct RenderedPhrase {
     int64_t start_sample = 0;   // At phrase->sample_rate (44.1 kHz)
-    double start_sec = 0.0;     // Exact timeline anchor in seconds (from TempoMap)
+    double start_sec = 0.0;     // Exact timeline anchor in seconds (including lead pad)
+    double musical_start_sec = 0.0; // Musical note span start (without lead/tail pad)
+    double musical_end_sec = 0.0;   // Musical note span end (without lead/tail pad)
     int32_t sample_rate = 44100;
     std::vector<float> mono_pcm;
 };
@@ -104,19 +106,26 @@ public:
     }
 
     // Merge/replace a single rendered phrase into the active timeline without wiping other phrases.
+    // Overlap is tested on the musical note span [musical_start_sec, musical_end_sec] (when set)
+    // so adjacent phrases' silent lead/tail pads never evict each other!
     void merge_phrase(std::shared_ptr<const RenderedPhrase> phrase) {
         if (!phrase || phrase->mono_pcm.empty()) return;
-        const double p_start = phrase->start_sec;
-        const double p_end = p_start + static_cast<double>(phrase->mono_pcm.size()) / std::max(1, phrase->sample_rate);
+        const auto span_of = [](const RenderedPhrase& r) -> std::pair<double, double> {
+            if (r.musical_end_sec > r.musical_start_sec) {
+                return {r.musical_start_sec, r.musical_end_sec};
+            }
+            const double dur = static_cast<double>(r.mono_pcm.size()) / std::max(1, r.sample_rate);
+            return {r.start_sec, r.start_sec + dur};
+        };
+        const auto [p_start, p_end] = span_of(*phrase);
         PhraseList next;
         if (auto cur = std::atomic_load_explicit(&active_, std::memory_order_acquire)) {
             next.reserve(cur->size() + 1);
             for (const auto& existing : *cur) {
                 if (!existing || existing->mono_pcm.empty()) continue;
-                const double e_start = existing->start_sec;
-                const double e_end = e_start + static_cast<double>(existing->mono_pcm.size()) / std::max(1, existing->sample_rate);
-                // Keep non-overlapping phrases (0.05s tolerance for tiny lead-pad boundary overlap)
-                if (e_end <= p_start + 0.05 || e_start >= p_end - 0.05) {
+                const auto [e_start, e_end] = span_of(*existing);
+                // Keep non-overlapping phrases (0.02s tolerance for exact note boundary adjacency)
+                if (e_end <= p_start + 0.02 || e_start >= p_end - 0.02) {
                     next.push_back(existing);
                 }
             }

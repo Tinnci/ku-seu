@@ -445,6 +445,10 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
         phrase->start_sec = phrase_start_sec - static_cast<double>(lead_samples) / static_cast<double>(vb_.sample_rate);
     }
     phrase->sample_rate = vb_.sample_rate;
+    phrase->musical_start_sec = phrase_start_sec;
+    const auto& last_note = notes.back();
+    const double last_end_ticks = static_cast<double>(last_note.position_ticks + last_note.duration_ticks);
+    phrase->musical_end_sec = tmap.ticks_to_seconds(last_end_ticks);
     phrase->mono_pcm = std::move(pcm);
 
     synth_span.add_field("phonemize_ms", phonemize_ms);
