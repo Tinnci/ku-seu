@@ -208,11 +208,25 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
         }
     };
 
+    auto is_unvoiced_consonant = [](const std::string& sym) -> bool {
+        auto sl = sym.find('/');
+        std::string core = (sl != std::string::npos) ? sym.substr(sl + 1) : sym;
+        static const char* kUnvoiced[] = {
+            "p", "t", "k", "f", "s", "sh", "th", "ch", "hh", "h",
+            "ts", "q", "x", "c", "cl", "ph", "kh", "tsh"
+        };
+        for (const char* u : kUnvoiced) {
+            if (core == u) return true;
+        }
+        return false;
+    };
+
     const int lead_pad_frames = 8;
     push_silence(lead_pad_frames, notes.front().midi_note);
 
     int cur_frame = lead_pad_frames;
     float prev_midi_f = static_cast<float>(notes.front().midi_note) + params.pitch_shift_semitones;
+    bool has_prev_note = false;
 
     for (const auto& note : notes) {
         // Absolute-target frame scheduling via piecewise TempoMap:
@@ -228,6 +242,19 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             const int gap_f = target_start_f - cur_frame;
             push_silence(gap_f, note.midi_note);
             cur_frame += gap_f;
+        } else if (has_prev_note && !durs.empty() && durs.back() >= 7 &&
+                   !note.lyric.empty() && note.lyric[0] != '+' && note.lyric != "-") {
+            // Word-boundary micro-separation: borrow 2 frames (23.2 ms) from previous note's tail
+            // to insert a crisp SP boundary without shifting timeline alignment (net drift = 0 frames!)
+            constexpr int kSep = 2;
+            durs.back() -= kSep;
+            f0_frames.resize(f0_frames.size() - kSep);
+            f0_voc.resize(f0_voc.size() - kSep);
+            tension_frames.resize(tension_frames.size() - kSep);
+            breath_frames.resize(breath_frames.size() - kSep);
+            gender_frames.resize(gender_frames.size() - kSep);
+            vel_frames.resize(vel_frames.size() - kSep);
+            push_silence(kSep, note.midi_note);
         }
 
         const int note_frames = std::max(4, target_end_f - cur_frame);
@@ -235,21 +262,46 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
         auto slots = note.phonemes;
         if (slots.empty()) slots.push_back(PhonemeSlot{"en/ah", 1.0f, 0.0f, true});
 
+        // Allocate phoneme frames with consonant clarity floor (>= 4 frames / 46 ms when note allows)
+        std::vector<int> slot_frames(slots.size(), 1);
         float rsum = 0.0f;
-        for (const auto& s : slots) rsum += std::max(0.01f, s.duration_ratio);
+        int n_vowels = 0;
+        for (const auto& s : slots) {
+            rsum += std::max(0.01f, s.duration_ratio);
+            if (s.is_vowel) ++n_vowels;
+        }
         int assigned = 0;
-        const float target_midi = static_cast<float>(note.midi_note) + note.pitch_offset + params.pitch_shift_semitones;
-
+        const int min_vowel_reserve = std::max(4, (note_frames * 45) / 100);
+        const int cons_floor = (note_frames >= 12) ? 4 : ((note_frames >= 8) ? 3 : 2);
         for (size_t i = 0; i < slots.size(); ++i) {
             int pf = (i + 1 == slots.size())
                          ? std::max(1, note_frames - assigned)
                          : std::max(1, static_cast<int>(std::lround(
                                note_frames * (std::max(0.01f, slots[i].duration_ratio) / rsum))));
+            if (!slots[i].is_vowel && n_vowels > 0 && pf < cons_floor) {
+                int max_cons = std::max(1, note_frames - min_vowel_reserve);
+                pf = std::min(cons_floor, max_cons);
+            }
             if (i + 1 < slots.size() && assigned + pf >= note_frames) {
                 pf = std::max(1, note_frames - assigned - static_cast<int>(slots.size() - 1 - i));
             }
+            slot_frames[i] = pf;
             assigned += pf;
+        }
+        // Rebalance any slight over/under allocation onto the primary vowel
+        if (assigned != note_frames) {
+            size_t primary_v = slots.size() - 1;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].is_vowel) { primary_v = i; break; }
+            }
+            slot_frames[primary_v] = std::max(1, slot_frames[primary_v] + (note_frames - assigned));
+        }
 
+        const float target_midi = static_cast<float>(note.midi_note) + note.pitch_offset + params.pitch_shift_semitones;
+        bool seen_vowel = false;
+
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const int pf = slot_frames[i];
             const std::string& sym = slots[i].symbol;
             tokens.push_back(phonemizer_.phoneme_id(sym));
             auto sl = sym.find('/');
@@ -258,15 +310,15 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             durs.push_back(pf);
 
             const bool is_sp = (sym == "SP" || sym == "AP");
+            const bool is_unvoiced = is_sp || is_unvoiced_consonant(sym);
+            const bool is_first_vowel = slots[i].is_vowel && !seen_vowel;
+            if (slots[i].is_vowel) seen_vowel = true;
+
             const float growl_v = std::clamp(note.growl + params.growl_offset, 0.0f, 1.0f);
             const float fals_v = std::clamp(note.falsetto + params.falsetto_offset, 0.0f, 1.0f);
             const float voic_v = std::clamp(note.voicing * params.voicing_scale, 0.0f, 1.0f);
             const float fmt_v = std::clamp(note.formant_shift + params.formant_shift_semitones, -12.0f, 12.0f);
 
-            // Map Growl (HG), Falsetto, Voicing (Hv) & Formant Shift into acoustic conditioning:
-            // - Growl boosts glottal tension + injects 28 Hz subharmonic pitch roughness on vowels
-            // - Falsetto lifts breathiness, softens tension, and brightens gender/formant
-            // - Voicing < 0.25 transitions vowel into whispered/unvoiced excitation
             const float t_val = std::clamp(note.tension + params.tension_offset + 0.45f * growl_v - 0.40f * fals_v, -1.0f, 1.0f);
             const float b_val = std::clamp(note.breathiness + params.breathiness_offset + 0.55f * fals_v + 0.65f * (1.0f - voic_v), -1.0f, 1.0f);
             const float g_val = std::clamp(note.gender + params.gender_offset + (fmt_v / 12.0f) - 0.22f * fals_v, -1.0f, 1.0f);
@@ -275,16 +327,14 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             for (int f = 0; f < pf; ++f) {
                 const float frac = static_cast<float>(f) / static_cast<float>(std::max(1, pf));
                 const float time_sec = static_cast<float>(f) / static_cast<float>(frames_per_sec);
-                // Hybrid Singing / Rap / Spoken prosody F0 generator (F5-TTS / Kokoro inspired)
                 float midi_f = target_midi;
                 if (note.delivery == VocalDelivery::Spoken || note.delivery == VocalDelivery::Rap) {
-                    // Natural speech prosody: gentle declination (-2.4 st spoken / -1.6 st rap) + onset pitch accent, no singing vibrato
                     const float decl = (note.delivery == VocalDelivery::Spoken) ? -2.4f : -1.6f;
                     const float accent = (slots[i].is_vowel) ? (0.9f * std::sin(3.14159265f * frac)) : 0.0f;
                     midi_f = target_midi + decl * frac + accent;
                 } else {
-                    // Smooth musical portamento on note onset (first 5 frames) + natural vibrato + growl roughness
-                    float glide_w = (i == 0 && f < 5) ? (static_cast<float>(f + 1) / 5.0f) : 1.0f;
+                    // Crisp 2-frame onset glide on first vowel only (keeps consonant attack sharp!)
+                    float glide_w = (is_first_vowel && f < 2) ? (static_cast<float>(f + 1) / 2.0f) : 1.0f;
                     float smooth_midi = prev_midi_f + glide_w * (target_midi - prev_midi_f);
                     const float vib_env = (slots[i].is_vowel && pf >= 14) ? std::max(0.0f, (frac - 0.25f) / 0.75f) : 0.0f;
                     const float growl_mod = (slots[i].is_vowel && growl_v > 0.01f)
@@ -295,7 +345,8 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
                 }
                 const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);
                 f0_frames.push_back(hz);
-                f0_voc.push_back((is_sp || voic_v < 0.15f) ? 0.0f : hz);
+                // Unvoiced consonants MUST receive 0.0f harmonic excitation for crisp word separation!
+                f0_voc.push_back((is_unvoiced || voic_v < 0.15f) ? 0.0f : hz);
                 tension_frames.push_back(t_val);
                 breath_frames.push_back(b_val);
                 gender_frames.push_back(g_val);
@@ -303,6 +354,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             }
         }
         prev_midi_f = target_midi;
+        has_prev_note = true;
     }
 
     push_silence(10, notes.back().midi_note);
