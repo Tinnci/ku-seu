@@ -40,7 +40,7 @@ jobs:
 
       - name: Restore Steinberg VST3 SDK cache
         id: vst3sdk-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ref/vst3sdk
           key: vst3sdk-${{ env.VST3_SDK_TAG }}-core-v1
@@ -55,7 +55,7 @@ jobs:
             base pluginterfaces public.sdk cmake
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/Library/Caches/ccache
           key: ccache-macos15-${{ hashFiles('CMakeLists.txt', 'src/**/*.hpp', 'src/**/*.cpp', 'src/**/*.mm') }}
