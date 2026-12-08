@@ -10,24 +10,28 @@
 namespace kuseu::diffsinger {
 
 enum class OdeSolver {
-    Euler = 0,    // 1st-order Rectified Flow Euler (fastest: ~1.3 ms/step on M6 ANE)
-    Midpoint = 1, // 2nd-order Runge-Kutta Midpoint ODE (high fidelity at 4-8 steps!)
+    Euler = 0,            // 1st-order Rectified Flow Euler (~1.3 ms/step on M6 ANE)
+    Midpoint = 1,         // 2nd-order Runge-Kutta Midpoint ODE (high fidelity at 4-8 steps)
+    Consistency1Step = 2, // Experimental 1-step Consistency / Rectified Flow jump (~1.3 ms total!)
+    Consistency2Step = 3, // Experimental 2-step Heun predictor-corrector (~2.6 ms total!)
 };
 
 enum class RenderQuality {
-    LQ = 0, // 6-step Rectified Flow Euler (~7.8 ms acoustic, ideal for live Auto-Render)
-    MQ = 1, // 8-step Rectified Flow Midpoint (balanced preview)
-    HQ = 2, // 20-step full diffusion/flow (studio export quality)
+    UltraFast = 0, // 2-step Consistency/Heun (~2.6 ms acoustic, experimental real-time!)
+    LQ = 1,        // 6-step Rectified Flow Euler (~7.8 ms acoustic, live Auto-Render)
+    MQ = 2,        // 8-step Rectified Flow Midpoint (balanced preview)
+    HQ = 3,        // 20-step full diffusion/flow (studio export quality)
 };
 
 // Apple Neural Engine 6-layer LynxNet2 acoustic diffusion / rectified-flow engine.
 // Loads compiled ANE MIL 1.3 denoiser + exact diffusion_embedding weights (time_embed.bin).
-// Runs N-step Euler or Midpoint ODE integration in ~1.25 ms/step (7.09 TFLOPS on Apple M6)
-// with arbitrary-length chunked overlap-add and exact mel denormalization.
+// Runs N-step Euler, Midpoint RK2, or 1-2 step Consistency/Heun ODE integration
+// in ~1.25 ms/step (7.09 TFLOPS on Apple M6) with arbitrary-length overlap-add.
 class AneAcousticEngine {
 public:
     static int default_steps_for_quality(RenderQuality q) noexcept {
         switch (q) {
+            case RenderQuality::UltraFast: return 2;
             case RenderQuality::LQ: return 6;
             case RenderQuality::MQ: return 8;
             case RenderQuality::HQ: return 20;
@@ -36,7 +40,9 @@ public:
     }
 
     static OdeSolver default_solver_for_quality(RenderQuality q) noexcept {
-        return (q == RenderQuality::MQ) ? OdeSolver::Midpoint : OdeSolver::Euler;
+        if (q == RenderQuality::UltraFast) return OdeSolver::Consistency2Step;
+        if (q == RenderQuality::MQ) return OdeSolver::Midpoint;
+        return OdeSolver::Euler;
     }
 
     bool load(const std::filesystem::path& compiled_acoustic_dir);

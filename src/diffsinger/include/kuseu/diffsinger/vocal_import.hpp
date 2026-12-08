@@ -33,9 +33,14 @@ public:
         double bpm = 120.0,
         const std::string& default_lang = "en");
 
+    // 5-second reference vocal WAV -> speaker embedding.
+    // If encoder_onnx (ECAPA-TDNN / CAM++ ONNX checkpoint) is provided or auto-discovered,
+    // runs in-process ONNX Runtime inference; otherwise uses Attentive Statistics Pooling (ASP) fallback.
     static std::vector<float> extract_timbre_embedding(
         const std::filesystem::path& ref_wav_path,
-        size_t embed_dim = 256);
+        size_t embed_dim = 256,
+        const std::filesystem::path& encoder_onnx = {},
+        bool* out_used_neural_encoder = nullptr);
 };
 
 } // namespace kuseu::diffsinger

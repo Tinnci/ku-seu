@@ -70,6 +70,8 @@ void print_usage() {
         "  status                                    Show voicebank, ANE readiness, and render stats\n"
         "  notes list [offset] [limit]               List notes with lyrics and phoneme slots\n"
         "  notes lyric <id> <text>                   Update note lyric and auto-phonemize\n"
+        "  notes delivery <id> <sing|rap|spoken>     Switch note between singing, rap, or spoken prosody\n"
+        "  choir render [preset] [count] [wav_out]   Render 4-8 voice ANE choir (unison_4|satb_4|broadway_6|cinematic_8)\n"
         "  phonemes validate <spec> [lang]           Validate phonemes against voicebank phonemes.json\n"
         "  phonemes set <id> <spec>                  Override note phonemes (e.g. \"s ah m\" or \"en/s en/ah en/m\")\n"
         "  phonemes timing <id> <r1,r2,...>          Set per-phoneme duration ratios (e.g. \"0.2,0.6,0.2\")\n"
@@ -130,6 +132,24 @@ int main(int argc, char** argv) {
             std::string lyr = argv[argi++];
             return http_call(port, "POST", "/v1/notes/lyric",
                              "{\"id\":" + std::to_string(id) + ",\"lyric\":\"" + json_esc(lyr) + "\"}");
+        }
+        if (sub == "delivery" && argi + 1 < argc) {
+            int id = std::atoi(argv[argi++]);
+            std::string del = argv[argi++];
+            return http_call(port, "POST", "/v1/notes/delivery",
+                             "{\"id\":" + std::to_string(id) + ",\"delivery\":\"" + json_esc(del) + "\"}");
+        }
+    }
+    if (cmd == "choir" && argi < argc) {
+        std::string sub = argv[argi++];
+        if (sub == "render") {
+            std::string pre = (argi < argc) ? argv[argi++] : "unison_4";
+            int cnt = (argi < argc) ? std::atoi(argv[argi++]) : 12;
+            std::string wout = (argi < argc) ? argv[argi++] : "";
+            std::string body = "{\"preset\":\"" + json_esc(pre) + "\",\"start_note\":0,\"count\":" + std::to_string(cnt);
+            if (!wout.empty()) body += ",\"wav_out\":\"" + json_esc(wout) + "\"";
+            body += "}";
+            return http_call(port, "POST", "/v1/choir/render", body);
         }
     }
     if (cmd == "phonemes" && argi < argc) {

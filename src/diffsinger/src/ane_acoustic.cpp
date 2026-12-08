@@ -178,14 +178,17 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     OdeSolver solver) {
     if (!kernel_ || !cond_cf || num_frames <= 0 || steps <= 0) return {};
 
+    if (solver == OdeSolver::Consistency1Step) steps = 1;
+    else if (solver == OdeSolver::Consistency2Step) steps = 2;
+
     const float t_start = std::clamp(1.0f - depth, 0.0f, 1.0f);
     const float t_span = 1.0f - t_start;
     const float dt = t_span / static_cast<float>(steps);
 
-    // Precompute time embeddings for all steps (and half-steps when using Midpoint RK2 ODE)
+    // Precompute time embeddings for all steps (and half/end steps for Midpoint / Heun 2-step)
     std::vector<std::vector<float>> t_embs(static_cast<size_t>(steps), std::vector<float>(768, 0.0f));
     std::vector<std::vector<float>> t_mid_embs;
-    if (solver == OdeSolver::Midpoint) {
+    if (solver == OdeSolver::Midpoint || solver == OdeSolver::Consistency2Step) {
         t_mid_embs.assign(static_cast<size_t>(steps), std::vector<float>(768, 0.0f));
     }
     for (int s = 0; s < steps; ++s) {
@@ -193,6 +196,8 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
         compute_time_embed(t_cur, t_embs[static_cast<size_t>(s)].data());
         if (solver == OdeSolver::Midpoint) {
             compute_time_embed(t_cur + 0.5f * dt, t_mid_embs[static_cast<size_t>(s)].data());
+        } else if (solver == OdeSolver::Consistency2Step) {
+            compute_time_embed(std::min(1.0f, t_cur + dt), t_mid_embs[static_cast<size_t>(s)].data());
         }
     }
 
@@ -266,9 +271,20 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
                     x_mid[i] = x_chunk[i] + 0.5f * dt * vel_chunk[i];
                 }
                 if (!eval_vel(x_mid.data(), t_mid_embs[static_cast<size_t>(s)].data())) return {};
-            }
-            for (size_t i = 0; i < x_chunk.size(); ++i) {
-                x_chunk[i] += dt * vel_chunk[i];
+                for (size_t i = 0; i < x_chunk.size(); ++i) x_chunk[i] += dt * vel_chunk[i];
+            } else if (solver == OdeSolver::Consistency2Step) {
+                // 2-step Heun predictor-corrector for Consistency / Rectified Flow (< 3 ms on M6 ANE)
+                std::vector<float> v0 = vel_chunk;
+                for (size_t i = 0; i < x_chunk.size(); ++i) {
+                    x_mid[i] = x_chunk[i] + dt * v0[i];
+                }
+                if (!eval_vel(x_mid.data(), t_mid_embs[static_cast<size_t>(s)].data())) return {};
+                for (size_t i = 0; i < x_chunk.size(); ++i) {
+                    x_chunk[i] += 0.5f * dt * (v0[i] + vel_chunk[i]);
+                }
+            } else {
+                // Euler or 1-step Consistency direct jump
+                for (size_t i = 0; i < x_chunk.size(); ++i) x_chunk[i] += dt * vel_chunk[i];
             }
         }
 

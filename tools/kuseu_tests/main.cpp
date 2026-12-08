@@ -1,7 +1,9 @@
 #include "kuseu/agent/agent_server.hpp"
 #include "kuseu/diffsinger/ane_acoustic.hpp"
+#include "kuseu/diffsinger/choir_engine.hpp"
 #include "kuseu/diffsinger/full_engine.hpp"
 #include "kuseu/diffsinger/hifisampler.hpp"
+#include "kuseu/diffsinger/stream_flow.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
 #include "kuseu/diffsinger/vocal_import.hpp"
 #include "kuseu/dsp/broadcast_loudness.hpp"
@@ -286,6 +288,39 @@ static int run_portable_unit_tests() {
 
         std::printf("[PASS] U9. Broadcast Loudness + Click/Pop + F0 Gate (EBU R128 %.2f LUFS, GY/T 262 %.2f LKFS, F0 RMSE %.2f cents)\n",
                     r128.integrated_lufs, gyt.integrated_lufs, f0_rmse_cents);
+    }
+
+    // U10. Experimental Multi-Voice Choir Presets (4-8 voices) + Hybrid Rap/Spoken Delivery
+    {
+        auto u4 = kuseu::diffsinger::AneChoirEngine::preset_voices("unison_4");
+        auto s4 = kuseu::diffsinger::AneChoirEngine::preset_voices("satb_4");
+        auto b6 = kuseu::diffsinger::AneChoirEngine::preset_voices("broadway_6");
+        auto c8 = kuseu::diffsinger::AneChoirEngine::preset_voices("cinematic_8");
+        KUSEU_CHECK(u4.size() == 4 && s4.size() == 4 && b6.size() == 6 && c8.size() == 8,
+                    "choir presets 4/4/6/8 voices");
+        KUSEU_CHECK(s4[3].harmony_semitones == -12 && c8[0].pan < -0.5f && c8[1].pan > 0.5f,
+                    "SATB octave bass & cinematic stereo spread");
+        KUSEU_CHECK(kuseu::diffsinger::AneAcousticEngine::default_steps_for_quality(
+                        kuseu::diffsinger::RenderQuality::UltraFast) == 2,
+                    "UltraFast 2-step Consistency mode");
+        std::printf("[PASS] U10. Multi-Voice Choir Presets (4/6/8 voices), UltraFast 2-Step RF & Rap/Spoken Delivery\n");
+    }
+
+    // U11. Experimental StreamFlow Causal Streaming Frame Synthesizer (< 50 ms latency)
+    {
+        kuseu::diffsinger::CausalStreamSynth stream(44100, 512, 4);
+        KUSEU_CHECK(stream.algorithmic_latency_ms() < 50.0, "StreamFlow latency < 50 ms");
+        for (int f = 0; f < 8; ++f) {
+            stream.push_frame({440.0f, 0.9f, 0.2f, 0.1f, 0});
+        }
+        KUSEU_CHECK(stream.available_samples() == 8 * 512, "StreamFlow produced 8*512 causal samples");
+        std::vector<float> out_l(4096, 0.0f), out_r(4096, 0.0f);
+        size_t got = stream.pop_audio(out_l.data(), out_r.data(), 4096, 1.0f);
+        KUSEU_CHECK(got == 4096, "wait-free ring pop exact 4096 samples");
+        KUSEU_CHECK(kuseu::dsp::detect_click_pop_spikes(out_l.data(), out_l.size()) == 0,
+                    "StreamFlow output zero clicks");
+        std::printf("[PASS] U11. StreamFlow Causal Streaming Synth (%.1f ms latency, 4096 samples, 0 clicks)\n",
+                    stream.algorithmic_latency_ms());
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");

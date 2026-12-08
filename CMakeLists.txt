@@ -111,6 +111,7 @@ add_library(kuseu_ds STATIC
   src/diffsinger/src/full_engine.cpp
   src/diffsinger/src/hifisampler.cpp
   src/diffsinger/src/vocal_import.cpp
+  src/diffsinger/src/choir_engine.cpp
 )
 target_include_directories(kuseu_ds PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/diffsinger/include

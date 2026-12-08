@@ -18,6 +18,12 @@ struct PhonemeSlot {
     bool is_vowel = false;
 };
 
+enum class VocalDelivery {
+    Sing = 0,   // Standard pitched singing (exact MIDI + vibrato)
+    Rap = 1,    // Rhythmic rap cadence (tight consonants, natural declension F0)
+    Spoken = 2, // Natural musical-theater spoken line (free speech prosody, no vibrato)
+};
+
 struct UstxNote {
     int id = 0;
     int64_t position_ticks = 0; // 480 ticks per beat
@@ -26,6 +32,7 @@ struct UstxNote {
     std::string lyric;
     std::string lang = "en";
     std::string voice_color;
+    VocalDelivery delivery = VocalDelivery::Sing;
 
     // OpenUtau-parity phoneme configuration
     bool has_phoneme_override = false;

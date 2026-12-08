@@ -1,4 +1,5 @@
 #include "kuseu/agent/agent_server.hpp"
+#include "kuseu/diffsinger/choir_engine.hpp"
 #include "kuseu/dsp/midi_writer.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
 
@@ -480,14 +481,65 @@ std::string VocalSession::handle_http_request(const std::string& method,
         return ss.str();
     }
 
+    if (method == "POST" && route == "/v1/notes/delivery") {
+        int id = json_get_int(body, "id", -1);
+        std::string del = json_get_string(body, "delivery", "sing");
+        if (id < 0 || static_cast<size_t>(id) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"invalid note id\"}";
+        }
+        auto& n = project_.notes[static_cast<size_t>(id)];
+        if (del == "rap") n.delivery = diffsinger::VocalDelivery::Rap;
+        else if (del == "spoken") n.delivery = diffsinger::VocalDelivery::Spoken;
+        else n.delivery = diffsinger::VocalDelivery::Sing;
+        revision_.fetch_add(1, std::memory_order_release);
+        return "{\"ok\":true,\"id\":" + std::to_string(id) + ",\"delivery\":\"" + json_escape(del) + "\"}";
+    }
+
+    if (method == "POST" && route == "/v1/choir/render") {
+        std::string preset = json_get_string(body, "preset", "unison_4");
+        int start_note = std::max(0, json_get_int(body, "start_note", 0));
+        int count = json_get_int(body, "count", std::min(12, static_cast<int>(project_.notes.size())));
+        std::string wav_out = json_get_string(body, "wav_out");
+        if (project_.notes.empty() || static_cast<size_t>(start_note) >= project_.notes.size()) {
+            return "{\"ok\":false,\"error\":\"no notes in range\"}";
+        }
+        size_t end_note = std::min(project_.notes.size(), static_cast<size_t>(start_note + std::max(1, count)));
+        std::vector<diffsinger::UstxNote> slice(
+            project_.notes.begin() + start_note, project_.notes.begin() + static_cast<ptrdiff_t>(end_note));
+        auto voices = diffsinger::AneChoirEngine::preset_voices(preset);
+        diffsinger::GlobalSynthParams cp = synth_params_;
+        cp.bpm = project_.bpm;
+        cp.quality = diffsinger::RenderQuality::LQ;
+        cp.diffusion_steps = 6;
+        auto res = diffsinger::AneChoirEngine::render_choir(engine_, slice, cp, voices);
+        if (!res.mono_mix) return "{\"ok\":false,\"error\":\"choir render failed\"}";
+        timeline_.publish({res.mono_mix});
+        bool saved = false;
+        if (!wav_out.empty()) {
+            saved = dsp::write_wav_pcm16(wav_out, res.mono_mix->mono_pcm.data(),
+                                         res.mono_mix->mono_pcm.size(), res.mono_mix->sample_rate);
+        }
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"preset\":\"" << json_escape(preset)
+           << "\",\"voices\":" << res.voices_rendered
+           << ",\"total_ms\":" << res.total_ms
+           << ",\"integrated_lufs\":" << res.audio_quality.integrated_lufs
+           << ",\"true_peak_dbtp\":" << res.audio_quality.true_peak_dbtp
+           << ",\"wav_saved\":" << (saved ? "true" : "false") << "}";
+        return ss.str();
+    }
+
     if (method == "POST" && route == "/v1/vocal/clone") {
         std::string wpath = json_get_string(body, "path");
         std::string name = json_get_string(body, "name", "cloned");
+        std::string enc = json_get_string(body, "encoder_onnx", "");
         if (wpath.empty()) return "{\"ok\":false,\"error\":\"missing path\"}";
-        auto emb = diffsinger::VocalImporter::extract_timbre_embedding(wpath, 256);
+        bool used_neural = false;
+        auto emb = diffsinger::VocalImporter::extract_timbre_embedding(wpath, 256, enc, &used_neural);
         if (emb.empty()) return "{\"ok\":false,\"error\":\"failed to extract timbre embedding\"}";
         engine_.set_custom_speaker_embed(name, std::move(emb));
-        return "{\"ok\":true,\"voice_color\":\"" + json_escape(name) + "\",\"dim\":256}";
+        return "{\"ok\":true,\"voice_color\":\"" + json_escape(name) +
+               "\",\"dim\":256,\"used_neural_encoder\":" + (used_neural ? "true" : "false") + "}";
     }
 
     if (method == "POST" && route == "/v1/render") {
@@ -498,7 +550,11 @@ std::string VocalSession::handle_http_request(const std::string& method,
         int steps = json_get_int(body, "steps", 0);
         std::string wav_out = json_get_string(body, "wav_out");
 
-        if (quality_str == "lq") {
+        if (quality_str == "ultra") {
+            synth_params_.quality = diffsinger::RenderQuality::UltraFast;
+            synth_params_.solver = diffsinger::OdeSolver::Consistency2Step;
+            if (steps <= 0) steps = 2;
+        } else if (quality_str == "lq") {
             synth_params_.quality = diffsinger::RenderQuality::LQ;
             synth_params_.solver = diffsinger::OdeSolver::Euler;
             if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
@@ -511,7 +567,9 @@ std::string VocalSession::handle_http_request(const std::string& method,
             synth_params_.solver = diffsinger::OdeSolver::Euler;
             if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
         }
-        if (solver_str == "midpoint") synth_params_.solver = diffsinger::OdeSolver::Midpoint;
+        if (solver_str == "consistency1") synth_params_.solver = diffsinger::OdeSolver::Consistency1Step;
+        else if (solver_str == "consistency2") synth_params_.solver = diffsinger::OdeSolver::Consistency2Step;
+        else if (solver_str == "midpoint") synth_params_.solver = diffsinger::OdeSolver::Midpoint;
         else if (solver_str == "euler") synth_params_.solver = diffsinger::OdeSolver::Euler;
         if (steps <= 0) steps = synth_params_.diffusion_steps;
 

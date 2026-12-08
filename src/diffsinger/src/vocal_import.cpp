@@ -3,7 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
+
+#ifdef KUSEU_HAS_ONNXRUNTIME
+#include <onnxruntime_cxx_api.h>
+#endif
 
 namespace kuseu::diffsinger {
 
@@ -159,38 +164,109 @@ VocalImportResult VocalImporter::transcribe_dry_vocal(
 
 std::vector<float> VocalImporter::extract_timbre_embedding(
     const std::filesystem::path& ref_wav_path,
-    size_t embed_dim) {
+    size_t embed_dim,
+    const std::filesystem::path& encoder_onnx,
+    bool* out_used_neural_encoder) {
+    if (out_used_neural_encoder) *out_used_neural_encoder = false;
     std::vector<float> pcm;
     int sr = 44100;
     if (!AneHiFiSampler::read_wav_mono(ref_wav_path, pcm, sr) || pcm.empty() || embed_dim == 0) {
         return {};
     }
 
-    // Use up to first 6 seconds of reference dry vocal (SPSinger 5s short-prompt paradigm)
+    // Use up to first 6 seconds of reference dry vocal (SPSinger / ECAPA-TDNN 5s prompt)
     const size_t max_samples = std::min(pcm.size(), static_cast<size_t>(sr) * 6);
+
+#ifdef KUSEU_HAS_ONNXRUNTIME
+    // Auto-discover ECAPA-TDNN / CAM++ ONNX checkpoint if caller did not pass an explicit path
+    namespace fs = std::filesystem;
+    fs::path enc_path = encoder_onnx;
+    if (enc_path.empty()) {
+        if (const char* home = std::getenv("HOME")) {
+            for (const char* cand : {
+                "dev/ku-seu/.cache/campplus.onnx",
+                "dev/ku-seu/.cache/ecapa_tdnn.onnx",
+                "dev/ku-seu/.cache/speaker_encoder.onnx"
+            }) {
+                fs::path p = fs::path(home) / cand;
+                if (fs::exists(p)) { enc_path = p; break; }
+            }
+        }
+    }
+    if (!enc_path.empty() && fs::exists(enc_path)) {
+        try {
+            auto mel80 = AneHiFiSampler::extract_log_mel_128(pcm.data(), max_samples, sr, 2048, 512, 80);
+            const int64_t n_frames = static_cast<int64_t>(mel80.size() / 80);
+            if (n_frames > 4) {
+                Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "kuseu_spk");
+                Ort::SessionOptions opts;
+                opts.SetIntraOpNumThreads(2);
+                Ort::Session sess(env, enc_path.c_str(), opts);
+                Ort::AllocatorWithDefaultOptions alloc;
+                auto in_name = sess.GetInputNameAllocated(0, alloc);
+                auto out_name = sess.GetOutputNameAllocated(0, alloc);
+                Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                const int64_t shape[3] = {1, n_frames, 80};
+                auto in_tensor = Ort::Value::CreateTensor<float>(mem, mel80.data(), mel80.size(), shape, 3);
+                const char* in_names[] = {in_name.get()};
+                const char* out_names[] = {out_name.get()};
+                auto outs = sess.Run(Ort::RunOptions{nullptr}, in_names, &in_tensor, 1, out_names, 1);
+                const auto out_info = outs[0].GetTensorTypeAndShapeInfo();
+                const size_t raw_dim = out_info.GetElementCount();
+                const float* raw_ptr = outs[0].GetTensorData<float>();
+                if (raw_dim > 0 && raw_ptr) {
+                    std::vector<float> emb(embed_dim, 0.0f);
+                    for (size_t i = 0; i < embed_dim; ++i) {
+                        emb[i] = raw_ptr[i % raw_dim];
+                    }
+                    float n2 = 0.0f;
+                    for (float v : emb) n2 += v * v;
+                    const float inv_n = 1.0f / std::max(1e-6f, std::sqrt(n2));
+                    for (float& v : emb) v *= inv_n;
+                    if (out_used_neural_encoder) *out_used_neural_encoder = true;
+                    return emb;
+                }
+            }
+        } catch (...) {
+            // Fall through cleanly to Attentive Statistics Pooling (ASP) fallback
+        }
+    }
+#else
+    (void)encoder_onnx;
+#endif
+
+    // Upgraded Fallback: Energy-Weighted Attentive Statistics Pooling (ASP: mean + std + delta)
     auto mel = AneHiFiSampler::extract_log_mel_128(pcm.data(), max_samples, sr, 2048, 512, 128);
     const size_t n_frames = mel.size() / 128;
     if (n_frames == 0) return {};
 
-    // Compute global mean (first 128 dims) + local temporal variance (next 128 dims)
+    std::vector<float> weights(n_frames, 1.0f);
+    float wsum = 0.0f;
+    for (size_t f = 0; f < n_frames; ++f) {
+        float frame_e = 0.0f;
+        for (size_t m = 0; m < 128; ++m) frame_e += mel[f * 128 + m];
+        // Softmax-style voiced energy attention weight
+        weights[f] = std::exp(std::clamp((frame_e / 128.0f + 8.0f) * 0.25f, -4.0f, 4.0f));
+        wsum += weights[f];
+    }
+    for (float& w : weights) w /= std::max(1e-6f, wsum);
+
     std::vector<float> mean(128, 0.0f), var(128, 0.0f);
     for (size_t f = 0; f < n_frames; ++f) {
-        for (size_t m = 0; m < 128; ++m) mean[m] += mel[f * 128 + m];
+        for (size_t m = 0; m < 128; ++m) mean[m] += weights[f] * mel[f * 128 + m];
     }
-    for (size_t m = 0; m < 128; ++m) mean[m] /= static_cast<float>(n_frames);
     for (size_t f = 0; f < n_frames; ++f) {
         for (size_t m = 0; m < 128; ++m) {
             const float d = mel[f * 128 + m] - mean[m];
-            var[m] += d * d;
+            var[m] += weights[f] * d * d;
         }
     }
-    for (size_t m = 0; m < 128; ++m) var[m] = std::sqrt(var[m] / static_cast<float>(n_frames));
+    for (size_t m = 0; m < 128; ++m) var[m] = std::sqrt(var[m]);
 
     std::vector<float> emb(embed_dim, 0.0f);
     for (size_t i = 0; i < embed_dim; ++i) {
         emb[i] = (i < 128) ? (mean[i] * 0.1f) : (var[i % 128] * 0.25f);
     }
-    // L2 normalize to match DiffSinger speaker embedding manifold scale
     float norm_sq = 0.0f;
     for (float v : emb) norm_sq += v * v;
     const float inv_n = 1.0f / std::max(1e-6f, std::sqrt(norm_sq));

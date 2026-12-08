@@ -268,15 +268,24 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             for (int f = 0; f < pf; ++f) {
                 const float frac = static_cast<float>(f) / static_cast<float>(std::max(1, pf));
                 const float time_sec = static_cast<float>(f) / static_cast<float>(frames_per_sec);
-                // Smooth musical portamento on note onset (first 5 frames) + natural vibrato + growl roughness
-                float glide_w = (i == 0 && f < 5) ? (static_cast<float>(f + 1) / 5.0f) : 1.0f;
-                float smooth_midi = prev_midi_f + glide_w * (target_midi - prev_midi_f);
-                const float vib_env = (slots[i].is_vowel && pf >= 14) ? std::max(0.0f, (frac - 0.25f) / 0.75f) : 0.0f;
-                const float growl_mod = (slots[i].is_vowel && growl_v > 0.01f)
-                                            ? (growl_v * 0.42f * std::sin(6.2831853f * 28.0f * time_sec))
-                                            : 0.0f;
-                const float midi_f = smooth_midi + vib_env * note.vibrato_depth *
-                                     std::sin(6.2831853f * note.vibrato_rate_hz * time_sec) + growl_mod;
+                // Hybrid Singing / Rap / Spoken prosody F0 generator (F5-TTS / Kokoro inspired)
+                float midi_f = target_midi;
+                if (note.delivery == VocalDelivery::Spoken || note.delivery == VocalDelivery::Rap) {
+                    // Natural speech prosody: gentle declination (-2.4 st spoken / -1.6 st rap) + onset pitch accent, no singing vibrato
+                    const float decl = (note.delivery == VocalDelivery::Spoken) ? -2.4f : -1.6f;
+                    const float accent = (slots[i].is_vowel) ? (0.9f * std::sin(3.14159265f * frac)) : 0.0f;
+                    midi_f = target_midi + decl * frac + accent;
+                } else {
+                    // Smooth musical portamento on note onset (first 5 frames) + natural vibrato + growl roughness
+                    float glide_w = (i == 0 && f < 5) ? (static_cast<float>(f + 1) / 5.0f) : 1.0f;
+                    float smooth_midi = prev_midi_f + glide_w * (target_midi - prev_midi_f);
+                    const float vib_env = (slots[i].is_vowel && pf >= 14) ? std::max(0.0f, (frac - 0.25f) / 0.75f) : 0.0f;
+                    const float growl_mod = (slots[i].is_vowel && growl_v > 0.01f)
+                                                ? (growl_v * 0.42f * std::sin(6.2831853f * 28.0f * time_sec))
+                                                : 0.0f;
+                    midi_f = smooth_midi + vib_env * note.vibrato_depth *
+                             std::sin(6.2831853f * note.vibrato_rate_hz * time_sec) + growl_mod;
+                }
                 const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);
                 f0_frames.push_back(hz);
                 f0_voc.push_back((is_sp || voic_v < 0.15f) ? 0.0f : hz);
