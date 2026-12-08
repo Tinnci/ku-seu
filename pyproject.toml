@@ -1,0 +1,15 @@
+[project]
+name = "ku-seu-tools"
+version = "0.1.0"
+description = "Reproducible Python tooling for ku-seu (ONNX-to-MIL ANE compiler, audio QA & Ableton sync)"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=2.0,<3.0",
+    "onnx>=1.17,<2.0",
+    "scipy>=1.14,<2.0",
+]
+
+[tool.uv]
+managed = true
+package = false

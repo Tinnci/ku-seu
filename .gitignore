@@ -23,3 +23,6 @@ __pycache__/
 
 # Local ONNX speaker/VC weights (exported via Colab CLI, not committed to Git)
 models/*.onnx
+
+# Reproducible local uv virtualenv (lockfile uv.lock is tracked in Git)
+.venv/
