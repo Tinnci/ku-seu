@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VST3_SDK_TAG: v3.8.1_build_84
+
+jobs:
+  build-and-test:
+    name: Build, Validate VST3 & Test (macOS Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (Homebrew)
+        run: |
+          brew install ninja onnxruntime ccache
+
+      - name: Restore Steinberg VST3 SDK cache
+        id: vst3sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ref/vst3sdk
+          key: vst3sdk-${{ env.VST3_SDK_TAG }}-core-v1
+
+      - name: Fetch Steinberg VST3 SDK (${{ env.VST3_SDK_TAG }})
+        if: steps.vst3sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ref
+          git clone --depth 1 --branch "${{ env.VST3_SDK_TAG }}" \
+            https://github.com/steinbergmedia/vst3sdk.git ref/vst3sdk
+          git -C ref/vst3sdk submodule update --init --depth 1 \
+            base pluginterfaces public.sdk cmake
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos15-${{ hashFiles('CMakeLists.txt', 'src/**/*.hpp', 'src/**/*.cpp', 'src/**/*.mm') }}
+          restore-keys: |
+            ccache-macos15-
+
+      - name: Configure CMake (Release, Ninja, arm64)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
+            -DVST3_SDK_ROOT="${GITHUB_WORKSPACE}/ref/vst3sdk"
+
+      - name: Build all targets (VST3, Metal UI, CLI & Tests)
+        run: |
+          cmake --build build --parallel
+          ccache --show-stats
+
+      - name: Run portable CTest suite
+        run: |
+          ctest --test-dir build --output-on-failure
+
+      - name: Ad-hoc sign & validate ku-seu.vst3 bundle
+        run: |
+          BUNDLE="build/VST3/Release/ku-seu.vst3"
+          codesign --force --deep --sign - "${BUNDLE}"
+          codesign --verify --deep --strict --verbose=2 "${BUNDLE}"
+          ./build/bin/Release/moduleinfotool -validate -path "${BUNDLE}"
+
+      - name: Package CI artifacts
+        run: |
+          mkdir -p dist
+          cp -R build/VST3/Release/ku-seu.vst3 dist/
+          cp build/kuseu-cli dist/
+          cp build/bin/Release/kuseu_ui_preview dist/
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ku-seu-macos-arm64-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+
+  python-tooling:
+    name: Lint & Syntax Check (tools/onnx2mil)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check & ruff lint
+        run: |
+          python3 -m py_compile tools/onnx2mil/*.py
+          pip install --quiet ruff
+          ruff check tools/onnx2mil --select E9,F63,F7,F82

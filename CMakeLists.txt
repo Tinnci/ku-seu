@@ -116,6 +116,9 @@ if(KUSEU_BUILD_TOOLS)
   add_executable(kuseu_tests tools/kuseu_tests/main.cpp)
   target_link_libraries(kuseu_tests PRIVATE kuseu_agent kuseu_ds kuseu_ane kuseu_dsp)
   target_compile_options(kuseu_tests PRIVATE -O3 -Wall -Wextra)
+
+  enable_testing()
+  add_test(NAME kuseu_unit_tests COMMAND kuseu_tests --unit)
 endif()
 
 # ---------------------------------------------------------------------------
