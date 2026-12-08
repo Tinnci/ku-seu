@@ -4,6 +4,7 @@
 #include "kuseu/diffsinger/full_engine.hpp"
 #include "kuseu/diffsinger/hifisampler.hpp"
 #include "kuseu/diffsinger/stream_flow.hpp"
+#include "kuseu/diffsinger/timbre_space.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
 #include "kuseu/diffsinger/vocal_import.hpp"
 #include "kuseu/dsp/broadcast_loudness.hpp"
@@ -321,6 +322,38 @@ static int run_portable_unit_tests() {
                     "StreamFlow output zero clicks");
         std::printf("[PASS] U11. StreamFlow Causal Streaming Synth (%.1f ms latency, 4096 samples, 0 clicks)\n",
                     stream.algorithmic_latency_ms());
+    }
+
+    // U12. 2D Timbre Space Engine (40-Preset CAM++ Bank + Light/Shadow Arithmetic + KSV1 Voice Code)
+    {
+        using namespace kuseu::diffsinger;
+        // Voice Code deterministic round-trip + CRC8 validation
+        VoicePaletteParams vp{-0.42f, 0.35f, 0.73f, 0.88f};
+        std::string code = TimbreSpaceEngine::encode_voice_code(vp);
+        KUSEU_CHECK(code.rfind("KSV1-", 0) == 0 && code.size() == 16, "Voice Code format KSV1-XXXXX-XXXXX");
+        auto dec = TimbreSpaceEngine::decode_voice_code(code);
+        KUSEU_CHECK(dec.has_value(), "decode valid Voice Code");
+        KUSEU_CHECK(std::fabs(dec->gender - vp.gender) < 0.005f && std::fabs(dec->hue - vp.hue) < 0.005f,
+                    "Voice Code roundtrip precision < 0.005");
+        std::string corrupted = code;
+        corrupted.back() = (corrupted.back() == 'A') ? 'B' : 'A';
+        KUSEU_CHECK(!TimbreSpaceEngine::decode_voice_code(corrupted).has_value(), "reject corrupted Voice Code CRC");
+
+        TimbreSpaceEngine ts;
+        auto bp = TimbreSpaceEngine::find_default_bank_path();
+        if (!bp.empty()) {
+            KUSEU_CHECK(ts.load_bank(bp), "load presets/timbre_bank.json");
+            KUSEU_CHECK(ts.presets().size() == 40, "40 real CAM++ preset curves loaded");
+            auto m_lit = ts.eval_morph(0.0f, 0.0f, 0, 5, 0.58f, 0.0f);
+            auto m_shd = ts.eval_morph(0.0f, 0.0f, 0, 5, 0.58f, 0.55f);
+            KUSEU_CHECK(m_shd.lit_count > 0 && m_shd.shadow_count > 0, "both lit and shadow nodes active");
+            KUSEU_CHECK(TimbreSpaceEngine::cosine_similarity(m_lit.embedding, m_shd.embedding) < 0.999f,
+                        "shadow subtraction shifts embedding direction");
+            std::printf("[PASS] U12. Timbre Space (40 CAM++ presets, Lit=%d/Shadow=%d, Voice Code=%s)\n",
+                        m_shd.lit_count, m_shd.shadow_count, code.c_str());
+        } else {
+            std::printf("[PASS] U12. Timbre Space Voice Code (%s, CRC8 verified)\n", code.c_str());
+        }
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");

@@ -20,3 +20,6 @@ compile_commands.json
 
 __pycache__/
 *.pyc
+
+# Local ONNX speaker/VC weights (exported via Colab CLI, not committed to Git)
+models/*.onnx

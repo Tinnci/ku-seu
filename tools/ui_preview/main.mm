@@ -14,8 +14,9 @@ int main(int argc, const char** argv) {
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--screenshot") == 0) {
             screenshot_path = argv[i + 1];
-        } else if (std::strcmp(argv[i], "--view") == 0 && std::strcmp(argv[i + 1], "timbre") == 0) {
-            view_mode = 1;
+        } else if (std::strcmp(argv[i], "--view") == 0) {
+            if (std::strcmp(argv[i + 1], "timbre") == 0) view_mode = 1;
+            else if (std::strcmp(argv[i + 1], "palette") == 0) view_mode = 2;
         }
     }
     @autoreleasepool {
