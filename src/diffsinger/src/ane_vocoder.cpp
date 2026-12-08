@@ -71,7 +71,7 @@ bool AneVocoder::load(const std::filesystem::path& compiled_mil_dir) {
     chunk_frames_ = parse_int(manifest, "frames", 32);
     const int samples = parse_int(manifest, "samples", chunk_frames_ * 512);
     hop_size_ = (chunk_frames_ > 0) ? (samples / chunk_frames_) : 512;
-    overlap_frames_ = std::min(8, chunk_frames_ / 4);
+    overlap_frames_ = std::min(24, chunk_frames_ / 2);
 
     nsf_cfg_.sample_rate = 44100;
     nsf_cfg_.hop_size = hop_size_;
@@ -124,11 +124,12 @@ std::vector<float> AneVocoder::synthesize(
     std::vector<float> har_chunk(static_cast<size_t>(chunk_samples), 0.0f);
     std::vector<float> wav_chunk(static_cast<size_t>(chunk_samples), 0.0f);
 
-    // Edge-trimmed raised-cosine crossfade: discard outer 25% of overlap on BOTH sides
-    // (where HiFi-GAN transposed-conv boundary padding distortion lives) and crossfade
-    // strictly across the clean interior of both chunks — eliminating metallic OLA phasing!
+    // Edge-trimmed raised-cosine crossfade: discard outer 37.5% (3/8) of overlap on BOTH sides
+    // (9 frames per side on T=64 / 6 frames per side on T=32, covering NSF-HiFiGAN's non-causal
+    // receptive field) and crossfade strictly across the clean 25% interior (6 frames on T=64 /
+    // 4 frames on T=32) — eliminating periodic metallic OLA phasing!
     std::vector<float> fade_in(static_cast<size_t>(overlap_samples), 0.0f);
-    const int trim = overlap_samples / 4;
+    const int trim = (overlap_samples * 3) / 8;
     const int mid_len = std::max(1, overlap_samples - 2 * trim);
     for (int i = 0; i < overlap_samples; ++i) {
         if (i < trim) {
@@ -144,15 +145,20 @@ std::vector<float> AneVocoder::synthesize(
     int chunks = 0;
     double ane_ms = 0.0;
 
+    constexpr float kSilenceMelFloor = -11.5f;
     for (int start_f = 0; start_f < num_frames; start_f += stride_frames) {
         const int valid_f = std::min(chunk_frames_, num_frames - start_f);
 
-        // Transpose [valid_f, 128] -> channel-first [128, chunk_frames_] with edge-repeat padding
+        // Transpose [valid_f, 128] -> channel-first [128, chunk_frames_].
+        // Pad final-chunk tail frames (f >= valid_f) with a consistent silence mel floor (-11.5f)
+        // matching zero-padded har_chunk so no harmonic ringing bleeds into the tail OLA region.
         for (int c = 0; c < 128; ++c) {
             float* dst_row = mel_chunk.data() + static_cast<size_t>(c) * chunk_frames_;
-            for (int f = 0; f < chunk_frames_; ++f) {
-                const int src_f = start_f + std::min(f, valid_f - 1);
-                dst_row[f] = mel_row_major[static_cast<size_t>(src_f) * 128 + c];
+            for (int f = 0; f < valid_f; ++f) {
+                dst_row[f] = mel_row_major[static_cast<size_t>(start_f + f) * 128 + c];
+            }
+            for (int f = valid_f; f < chunk_frames_; ++f) {
+                dst_row[f] = kSilenceMelFloor;
             }
         }
 

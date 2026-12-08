@@ -181,8 +181,9 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     if (solver == OdeSolver::Consistency1Step) steps = 1;
     else if (solver == OdeSolver::Consistency2Step) steps = 2;
 
-    const float t_start = std::clamp(1.0f - depth, 0.0f, 1.0f);
-    const float t_span = 1.0f - t_start;
+    const float safe_depth = std::isfinite(depth) ? std::clamp(depth, 0.0f, 1.0f) : 1.0f;
+    const float t_start = 1.0f - safe_depth;
+    const float t_span = safe_depth;
     const float dt = t_span / static_cast<float>(steps);
 
     // Precompute time embeddings for all steps (and half/end steps for Midpoint / Heun 2-step)
@@ -192,12 +193,14 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
         t_mid_embs.assign(static_cast<size_t>(steps), std::vector<float>(768, 0.0f));
     }
     for (int s = 0; s < steps; ++s) {
-        const float t_cur = t_start + static_cast<float>(s) * dt;
+        const float t_cur = std::clamp(t_start + static_cast<float>(s) * dt, 0.0f, 1.0f);
         compute_time_embed(t_cur, t_embs[static_cast<size_t>(s)].data());
         if (solver == OdeSolver::Midpoint) {
-            compute_time_embed(t_cur + 0.5f * dt, t_mid_embs[static_cast<size_t>(s)].data());
+            const float t_mid = std::clamp(t_cur + 0.5f * dt, 0.0f, 1.0f);
+            compute_time_embed(t_mid, t_mid_embs[static_cast<size_t>(s)].data());
         } else if (solver == OdeSolver::Consistency2Step) {
-            compute_time_embed(std::min(1.0f, t_cur + dt), t_mid_embs[static_cast<size_t>(s)].data());
+            const float t_end = std::clamp(t_cur + dt, 0.0f, 1.0f);
+            compute_time_embed(t_end, t_mid_embs[static_cast<size_t>(s)].data());
         }
     }
 
@@ -209,16 +212,39 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     std::vector<float> x_chunk(static_cast<size_t>(128) * frames_, 0.0f);
     std::vector<float> x_mid(static_cast<size_t>(128) * frames_, 0.0f);
     std::vector<float> vel_chunk(static_cast<size_t>(128) * frames_, 0.0f);
+    std::vector<float> v0;
+    if (solver == OdeSolver::Consistency2Step) {
+        v0.resize(x_chunk.size(), 0.0f);
+    }
     std::vector<float> cond_base(static_cast<size_t>(768) * frames_, 0.0f);
     std::vector<float> cond_step(static_cast<size_t>(768) * frames_, 0.0f);
 
     std::mt19937 rng(seed);
     std::normal_distribution<float> norm(0.0f, 1.0f);
 
-    std::vector<float> fade_in(static_cast<size_t>(overlap_frames_));
-    for (int i = 0; i < overlap_frames_; ++i) {
-        const float u = static_cast<float>(i) / static_cast<float>(overlap_frames_);
-        fade_in[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(3.14159265358979323846f * u));
+    // Pre-generate phrase-level shared Gaussian noise grid when x_init_cf is null so overlapping
+    // chunks start from identical x(0) in the overlap region (eliminating trajectory divergence).
+    std::vector<float> noise_grid;
+    int noise_grid_frames = 0;
+    if (!x_init_cf) {
+        int last_start = 0;
+        while (last_start + frames_ < num_frames) last_start += stride;
+        noise_grid_frames = last_start + frames_;
+        noise_grid.resize(static_cast<size_t>(128) * noise_grid_frames);
+        for (float& v : noise_grid) v = norm(rng);
+    }
+
+    // Context-trimmed stitching: retain full overlap_frames_ (32) during diffusion so both chunks
+    // see left/right acoustic context, then discard outer boundary context frames on both sides
+    // (trim = 14 frames/side for overlap=32) and apply only an ultra-short 4-frame (~46 ms)
+    // raised-cosine seam in the clean interior. Preserves 100% of Mel spectral variance across
+    // chunk boundaries (avoiding the 0.5x variance attenuation of wide 32-frame Mel OLA).
+    const int trim = (overlap_frames_ * 7) / 16;
+    const int seam_frames = std::max(0, overlap_frames_ - 2 * trim);
+    std::vector<float> seam_fade_in(static_cast<size_t>(seam_frames));
+    for (int i = 0; i < seam_frames; ++i) {
+        const float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(seam_frames);
+        seam_fade_in[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(3.14159265358979323846f * u));
     }
 
     int chunks = 0;
@@ -236,17 +262,22 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
             }
         }
 
-        // Initialize x_chunk from x_init_cf or Gaussian noise
+        // Initialize x_chunk from x_init_cf or shared phrase-level Gaussian noise grid
         if (x_init_cf) {
             for (int c = 0; c < 128; ++c) {
                 const float* src_row = x_init_cf + static_cast<size_t>(c) * num_frames;
                 float* dst_row = x_chunk.data() + static_cast<size_t>(c) * frames_;
                 for (int f = 0; f < frames_; ++f) {
-                    dst_row[f] = src_row[start_f + std::min(f, valid_f - 1)];
+                    const float v = src_row[start_f + std::min(f, valid_f - 1)];
+                    dst_row[f] = std::isfinite(v) ? v : 0.0f;
                 }
             }
         } else {
-            for (float& v : x_chunk) v = norm(rng);
+            for (int c = 0; c < 128; ++c) {
+                const float* src_row = noise_grid.data() + static_cast<size_t>(c) * noise_grid_frames;
+                float* dst_row = x_chunk.data() + static_cast<size_t>(c) * frames_;
+                std::memcpy(dst_row, src_row + start_f, static_cast<size_t>(frames_) * sizeof(float));
+            }
         }
 
         // Apple M6 ANE Rectified Flow ODE loop (1st-order Euler or 2nd-order Midpoint RK2)
@@ -268,35 +299,58 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
             if (!eval_vel(x_chunk.data(), t_embs[static_cast<size_t>(s)].data())) return {};
             if (solver == OdeSolver::Midpoint) {
                 for (size_t i = 0; i < x_chunk.size(); ++i) {
-                    x_mid[i] = x_chunk[i] + 0.5f * dt * vel_chunk[i];
+                    const float v1 = std::isfinite(vel_chunk[i]) ? vel_chunk[i] : 0.0f;
+                    x_mid[i] = x_chunk[i] + 0.5f * dt * v1;
                 }
                 if (!eval_vel(x_mid.data(), t_mid_embs[static_cast<size_t>(s)].data())) return {};
-                for (size_t i = 0; i < x_chunk.size(); ++i) x_chunk[i] += dt * vel_chunk[i];
+                for (size_t i = 0; i < x_chunk.size(); ++i) {
+                    const float v2 = std::isfinite(vel_chunk[i]) ? vel_chunk[i] : 0.0f;
+                    x_chunk[i] += dt * v2;
+                }
             } else if (solver == OdeSolver::Consistency2Step) {
                 // 2-step Heun predictor-corrector for Consistency / Rectified Flow (< 3 ms on M6 ANE)
-                std::vector<float> v0 = vel_chunk;
                 for (size_t i = 0; i < x_chunk.size(); ++i) {
-                    x_mid[i] = x_chunk[i] + dt * v0[i];
+                    const float v = std::isfinite(vel_chunk[i]) ? vel_chunk[i] : 0.0f;
+                    v0[i] = v;
+                    x_mid[i] = x_chunk[i] + dt * v;
                 }
                 if (!eval_vel(x_mid.data(), t_mid_embs[static_cast<size_t>(s)].data())) return {};
                 for (size_t i = 0; i < x_chunk.size(); ++i) {
-                    x_chunk[i] += 0.5f * dt * (v0[i] + vel_chunk[i]);
+                    const float v1 = std::isfinite(vel_chunk[i]) ? vel_chunk[i] : 0.0f;
+                    x_chunk[i] += 0.5f * dt * (v0[i] + v1);
                 }
             } else {
                 // Euler or 1-step Consistency direct jump
-                for (size_t i = 0; i < x_chunk.size(); ++i) x_chunk[i] += dt * vel_chunk[i];
+                for (size_t i = 0; i < x_chunk.size(); ++i) {
+                    const float v = std::isfinite(vel_chunk[i]) ? vel_chunk[i] : 0.0f;
+                    x_chunk[i] += dt * v;
+                }
             }
         }
 
-        // Denormalize (mel = x * 6.0 - 6.0) & overlap-add into full_mel [num_frames, 128]
+        // Denormalize (mel = x * mel_scale_ + mel_bias_) & context-trimmed stitch into full_mel [num_frames, 128]
         const bool is_first = (start_f == 0);
         for (int f = 0; f < valid_f; ++f) {
+            if (!is_first && f < trim) {
+                // Discard left-boundary context frames of current chunk; retain clean interior of previous chunk.
+                continue;
+            }
             float* dst_frame = full_mel.data() + static_cast<size_t>(start_f + f) * 128;
-            const bool in_ov = (!is_first && f < overlap_frames_);
-            const float w = in_ov ? fade_in[static_cast<size_t>(f)] : 1.0f;
-            for (int c = 0; c < 128; ++c) {
-                const float m_val = x_chunk[static_cast<size_t>(c) * frames_ + f] * mel_scale_ + mel_bias_;
-                dst_frame[c] = in_ov ? (dst_frame[c] * (1.0f - w) + m_val * w) : m_val;
+            const bool in_seam = (!is_first && f < trim + seam_frames);
+            if (in_seam) {
+                const float w = seam_fade_in[static_cast<size_t>(f - trim)];
+                const float one_minus_w = 1.0f - w;
+                for (int c = 0; c < 128; ++c) {
+                    const float x_val = x_chunk[static_cast<size_t>(c) * frames_ + f];
+                    const float m_val = (std::isfinite(x_val) ? x_val : 0.0f) * mel_scale_ + mel_bias_;
+                    dst_frame[c] = dst_frame[c] * one_minus_w + m_val * w;
+                }
+            } else {
+                // First chunk or clean interior of current chunk (overwriting previous chunk's right-boundary context).
+                for (int c = 0; c < 128; ++c) {
+                    const float x_val = x_chunk[static_cast<size_t>(c) * frames_ + f];
+                    dst_frame[c] = (std::isfinite(x_val) ? x_val : 0.0f) * mel_scale_ + mel_bias_;
+                }
             }
         }
         chunks++;
@@ -306,7 +360,8 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     const double total_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t0).count();
     if (out_stats) {
-        const int evals_per_step = (solver == OdeSolver::Midpoint) ? 2 : 1;
+        const int evals_per_step =
+            (solver == OdeSolver::Midpoint || solver == OdeSolver::Consistency2Step) ? 2 : 1;
         out_stats->total_ms = total_ms;
         out_stats->per_step_ms = total_ms / static_cast<double>(std::max(1, steps * evals_per_step * chunks));
         out_stats->steps = steps;

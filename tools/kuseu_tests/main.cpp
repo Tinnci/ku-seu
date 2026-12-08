@@ -466,7 +466,10 @@ int main(int argc, char** argv) {
     KUSEU_CHECK(home_c != nullptr, "HOME env set");
     const fs::path home(home_c);
     const fs::path chiaki_dir = home / "Library/OpenUtau/Singers/Chiaki";
-    const fs::path voc_dir = home / "dev/ku-seu/.cache/chiaki_vocoder_t32";
+    const fs::path voc_t64 = home / "dev/ku-seu/.cache/chiaki_vocoder_t64";
+    const fs::path voc_dir = fs::exists(voc_t64 / "model.mil")
+                                 ? voc_t64
+                                 : (home / "dev/ku-seu/.cache/chiaki_vocoder_t32");
     const fs::path ac_dir = home / "dev/ku-seu/.cache/chiaki_acoustic_t256";
     const fs::path ustx_path = home / "Composer/resources/OurTime_OpenUtau.ustx";
 

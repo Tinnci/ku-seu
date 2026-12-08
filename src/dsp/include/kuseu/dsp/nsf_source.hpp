@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Accelerate/Accelerate.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -29,6 +30,7 @@ inline std::vector<float> synthesize_nsf_source(
     int num_frames,
     const NsfSourceConfig& cfg,
     uint32_t seed = 42) {
+    if (num_frames <= 0 || cfg.hop_size <= 0) return {};
     const int n_samples = num_frames * cfg.hop_size;
     const int n_harm = cfg.harmonic_num + 1;
     std::vector<float> out(static_cast<size_t>(n_samples), cfg.linear_bias);
@@ -51,6 +53,47 @@ inline std::vector<float> synthesize_nsf_source(
         }
     }
 
+    // 1b. Build 32-sample raised-cosine V/UV amplitude envelope so harmonics and noise floor
+    //     ramp smoothly (0->1 on UV->V onset, 1->0 on V->UV offset) with zero step clicks.
+    constexpr int kFadeSamples = 32;
+    constexpr float kPi = 3.14159265358979323846f;
+    std::vector<float> voiced_env(static_cast<size_t>(n_samples), 0.0f);
+    for (int i = 0; i < n_samples;) {
+        if (f0_up[static_cast<size_t>(i)] <= cfg.voiced_threshold) {
+            ++i;
+            continue;
+        }
+        const int run_start = i;
+        while (i < n_samples && f0_up[static_cast<size_t>(i)] > cfg.voiced_threshold) {
+            voiced_env[static_cast<size_t>(i)] = 1.0f;
+            ++i;
+        }
+        const int run_end = i;
+        const int run_len = run_end - run_start;
+        const bool has_onset = (run_start > 0);
+        const bool has_offset = (run_end < n_samples);
+
+        int ramp_in = 0;
+        int ramp_out = 0;
+        if (has_onset && has_offset) {
+            ramp_in = std::min(kFadeSamples, run_len / 2);
+            ramp_out = std::min(kFadeSamples, run_len - ramp_in);
+        } else if (has_onset) {
+            ramp_in = std::min(kFadeSamples, run_len);
+        } else if (has_offset) {
+            ramp_out = std::min(kFadeSamples, run_len);
+        }
+
+        for (int k = 0; k < ramp_in; ++k) {
+            const float t = static_cast<float>(k) / static_cast<float>(ramp_in);
+            voiced_env[static_cast<size_t>(run_start + k)] = 0.5f * (1.0f - std::cos(kPi * t));
+        }
+        for (int k = 0; k < ramp_out; ++k) {
+            const float t = static_cast<float>(k + 1) / static_cast<float>(ramp_out);
+            voiced_env[static_cast<size_t>(run_end - ramp_out + k)] = 0.5f * (1.0f + std::cos(kPi * t));
+        }
+    }
+
     std::mt19937 rng(seed);
     std::normal_distribution<float> norm(0.0f, 1.0f);
     std::uniform_real_distribution<double> uni01(0.0, 1.0);
@@ -60,6 +103,9 @@ inline std::vector<float> synthesize_nsf_source(
     const float two_pi = 6.28318530717958647692f;
     const float inv_sr = 1.0f / static_cast<float>(cfg.sample_rate);
     const float unvoiced_std = cfg.sine_amp / 3.0f;
+    const float nyq_lo = static_cast<float>(cfg.sample_rate) * 0.44f;
+    const float nyq_hi = static_cast<float>(cfg.sample_rate) * 0.48f;
+    const float inv_nyq_span = 1.0f / std::max(1.0f, nyq_hi - nyq_lo);
 
     // 2. Accumulate phase per harmonic with random initial phase for h >= 1 (matches OpenUtau SineGen,
     //    breaking coherent sawtooth/buzzing impulse trains that cause metallic vocal timbre!)
@@ -80,11 +126,21 @@ inline std::vector<float> synthesize_nsf_source(
 
         for (int i = 0; i < n_samples; ++i) {
             const float f0_i = std::min(f0_up[static_cast<size_t>(i)], cfg.max_f0_hz);
-            const bool voiced = f0_i > cfg.voiced_threshold;
-            // Smooth 24-sample UV fade-in/out guard prevents harsh step clicks while keeping UV clean
-            const bool below_nyquist = (!cfg.mini_nsf) || (f0_i * mult < cfg.sample_rate * 0.48f);
-            const float n_amp = voiced ? cfg.noise_std : unvoiced_std;
-            const float s_val = ((voiced && below_nyquist) ? (sin_buf[static_cast<size_t>(i)] * cfg.sine_amp) : 0.0f)
+            const float env = voiced_env[static_cast<size_t>(i)];
+            // Smooth raised-cosine Nyquist taper between 0.44*sr and 0.48*sr prevents metallic
+            // harmonic on/off modulation during high-pitch vibrato/portamento.
+            float nyq_gain = 1.0f;
+            if (cfg.mini_nsf) {
+                const float harm_hz = f0_i * mult;
+                if (harm_hz >= nyq_hi) {
+                    nyq_gain = 0.0f;
+                } else if (harm_hz > nyq_lo) {
+                    const float t = (harm_hz - nyq_lo) * inv_nyq_span;
+                    nyq_gain = 0.5f * (1.0f + std::cos(kPi * t));
+                }
+            }
+            const float n_amp = unvoiced_std + env * (cfg.noise_std - unvoiced_std);
+            const float s_val = sin_buf[static_cast<size_t>(i)] * (cfg.sine_amp * env * nyq_gain)
                               + norm(rng) * n_amp;
             out[static_cast<size_t>(i)] += s_val * w_h;
         }
