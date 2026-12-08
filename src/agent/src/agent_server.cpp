@@ -116,8 +116,11 @@ bool VocalSession::init(const std::filesystem::path& voicebank_dir,
                         const std::filesystem::path& compiled_ane_vocoder_dir,
                         const std::filesystem::path& initial_ustx) {
     std::lock_guard<std::mutex> lk(mu_);
-    bool ok = engine_.load(voicebank_dir, compiled_ane_vocoder_dir);
-    if (!initial_ustx.empty() && std::filesystem::exists(initial_ustx)) {
+    bool ok = engine_.is_loaded();
+    if (!ok) {
+        ok = engine_.load(voicebank_dir, compiled_ane_vocoder_dir);
+    }
+    if (project_.notes.empty() && !initial_ustx.empty() && std::filesystem::exists(initial_ustx)) {
         if (auto p = diffsinger::load_ustx(initial_ustx)) {
             project_ = std::move(*p);
             synth_params_.bpm = project_.bpm;
@@ -149,6 +152,7 @@ std::string VocalSession::handle_http_request(const std::string& method,
            << ",\"project\":\"" << json_escape(project_.name) << "\""
            << ",\"bpm\":" << project_.bpm
            << ",\"note_count\":" << project_.notes.size()
+           << ",\"rendered_phrases\":" << timeline_.phrase_count()
            << ",\"vocab_size\":" << engine_.phonemizer().vocab_size()
            << ",\"revision\":" << revision_.load()
            << ",\"last_render\":{\"total_ms\":" << last_stats_.total_ms
@@ -628,30 +632,95 @@ std::string VocalSession::handle_http_request(const std::string& method,
             return "{\"ok\":false,\"error\":\"no notes in range\"}";
         }
         size_t end_note = std::min(project_.notes.size(), static_cast<size_t>(start_note + std::max(1, count)));
-        std::vector<diffsinger::UstxNote> slice(
-            project_.notes.begin() + start_note, project_.notes.begin() + static_cast<ptrdiff_t>(end_note));
 
         synth_params_.bpm = project_.bpm;
         synth_params_.diffusion_steps = std::clamp(steps, 1, 50);
 
+        // Split [start_note..end_note) into natural musical phrases (gap >= 480 ticks or max 16 notes/phrase)
+        // so full-song renders fit cleanly in ANE windows and publish progressively to the lock-free timeline!
+        std::vector<std::pair<size_t, size_t>> chunks;
+        size_t c_start = static_cast<size_t>(start_note);
+        for (size_t i = c_start + 1; i <= end_note; ++i) {
+            bool split = (i == end_note) || ((i - c_start) >= 16);
+            if (!split) {
+                const auto& prev = project_.notes[i - 1];
+                const auto& cur = project_.notes[i];
+                const int64_t gap = cur.position_ticks - (prev.position_ticks + prev.duration_ticks);
+                if (gap >= 480) split = true;
+            }
+            if (split) {
+                chunks.push_back({c_start, i});
+                c_start = i;
+            }
+        }
+
         diffsinger::FullSynthStats stats{};
-        auto phrase = engine_.synthesize_notes(std::move(slice), synth_params_, &stats);
-        if (!phrase) {
+        std::vector<std::shared_ptr<const dsp::RenderedPhrase>> rendered;
+        rendered.reserve(chunks.size());
+
+        for (const auto& [cs, ce] : chunks) {
+            std::vector<diffsinger::UstxNote> slice(
+                project_.notes.begin() + static_cast<ptrdiff_t>(cs),
+                project_.notes.begin() + static_cast<ptrdiff_t>(ce));
+            diffsinger::FullSynthStats st{};
+            auto phrase = engine_.synthesize_notes(std::move(slice), synth_params_, &st);
+            if (!phrase) continue;
+            timeline_.merge_phrase(phrase);
+            rendered.push_back(phrase);
+            stats.phonemize_ms += st.phonemize_ms;
+            stats.frontend_ms += st.frontend_ms;
+            stats.acoustic_ms += st.acoustic_ms;
+            stats.nsf_ms += st.nsf_ms;
+            stats.ane_vocoder_ms += st.ane_vocoder_ms;
+            stats.total_ms += st.total_ms;
+            stats.num_frames += st.num_frames;
+            stats.num_samples += st.num_samples;
+            stats.num_phonemes += st.num_phonemes;
+            stats.used_ane_acoustic = st.used_ane_acoustic;
+            stats.has_dur_predictor = st.has_dur_predictor;
+            stats.has_pitch_predictor = st.has_pitch_predictor;
+            stats.has_variance_predictor = st.has_variance_predictor;
+            stats.audio_quality = st.audio_quality;
+        }
+        if (rendered.empty()) {
             return "{\"ok\":false,\"error\":\"synthesis failed\"}";
         }
         last_stats_ = stats;
-        timeline_.publish({phrase});
         revision_.fetch_add(1, std::memory_order_release);
 
         bool wav_saved = false;
+        double audio_sec = 0.0;
         if (!wav_out.empty()) {
-            wav_saved = dsp::write_wav_pcm16(wav_out, phrase->mono_pcm.data(),
-                                             phrase->mono_pcm.size(),
-                                             static_cast<uint32_t>(phrase->sample_rate));
+            if (rendered.size() == 1) {
+                wav_saved = dsp::write_wav_pcm16(wav_out, rendered[0]->mono_pcm.data(),
+                                                 rendered[0]->mono_pcm.size(),
+                                                 static_cast<uint32_t>(rendered[0]->sample_rate));
+                audio_sec = static_cast<double>(rendered[0]->mono_pcm.size()) / static_cast<double>(rendered[0]->sample_rate);
+            } else {
+                const int32_t sr = rendered[0]->sample_rate;
+                int64_t min_s = rendered[0]->start_sample;
+                int64_t max_e = min_s;
+                for (const auto& p : rendered) {
+                    min_s = std::min(min_s, p->start_sample);
+                    max_e = std::max(max_e, p->start_sample + static_cast<int64_t>(p->mono_pcm.size()));
+                }
+                std::vector<float> stitched(static_cast<size_t>(std::max<int64_t>(0, max_e - min_s)), 0.0f);
+                for (const auto& p : rendered) {
+                    const size_t off = static_cast<size_t>(p->start_sample - min_s);
+                    for (size_t k = 0; k < p->mono_pcm.size() && off + k < stitched.size(); ++k) {
+                        stitched[off + k] = std::clamp(stitched[off + k] + p->mono_pcm[k], -1.0f, 1.0f);
+                    }
+                }
+                wav_saved = dsp::write_wav_pcm16(wav_out, stitched.data(), stitched.size(), static_cast<uint32_t>(sr));
+                audio_sec = static_cast<double>(stitched.size()) / static_cast<double>(sr);
+            }
+        } else {
+            audio_sec = static_cast<double>(stats.num_samples) / static_cast<double>(rendered[0]->sample_rate);
         }
-        const double audio_sec = static_cast<double>(phrase->mono_pcm.size()) / static_cast<double>(phrase->sample_rate);
         std::ostringstream ss;
-        ss << "{\"ok\":true,\"audio_sec\":" << audio_sec
+        ss << "{\"ok\":true,\"phrases\":" << rendered.size()
+           << ",\"rendered_phrases\":" << timeline_.phrase_count()
+           << ",\"audio_sec\":" << audio_sec
            << ",\"samples\":" << stats.num_samples
            << ",\"frames\":" << stats.num_frames
            << ",\"phonemes\":" << stats.num_phonemes

@@ -49,8 +49,11 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
         const fs::path ustx_path = fs::path(home) / "Composer/resources/OurTime_OpenUtau.ustx";
 
         if (session_->init(vb_dir, voc_dir, ustx_path)) {
-            // Pre-render opening 12 notes of Our Time via full C++ DiffSinger + M6 ANE Vocoder
-            session_->handle_http_request("POST", "/v1/render", "{\"start_note\":0,\"count\":12,\"steps\":20}");
+            // Progressively render ALL phrases of the loaded score via C++ DiffSinger + M6 ANE Vocoder
+            // (Phrase 1 is published in ~230 ms; remaining phrases stream into timeline in ~3-5 s)
+            if (session_->timeline().phrase_count() == 0) {
+                session_->handle_http_request("POST", "/v1/render", "{\"start_note\":0,\"count\":9999,\"steps\":20}");
+            }
             ane_ready_.store(true, std::memory_order_release);
         }
     });

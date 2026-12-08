@@ -103,6 +103,36 @@ public:
         std::atomic_store_explicit(&active_, std::move(snapshot), std::memory_order_release);
     }
 
+    // Merge/replace a single rendered phrase into the active timeline without wiping other phrases.
+    void merge_phrase(std::shared_ptr<const RenderedPhrase> phrase) {
+        if (!phrase || phrase->mono_pcm.empty()) return;
+        const double p_start = phrase->start_sec;
+        const double p_end = p_start + static_cast<double>(phrase->mono_pcm.size()) / std::max(1, phrase->sample_rate);
+        PhraseList next;
+        if (auto cur = std::atomic_load_explicit(&active_, std::memory_order_acquire)) {
+            next.reserve(cur->size() + 1);
+            for (const auto& existing : *cur) {
+                if (!existing || existing->mono_pcm.empty()) continue;
+                const double e_start = existing->start_sec;
+                const double e_end = e_start + static_cast<double>(existing->mono_pcm.size()) / std::max(1, existing->sample_rate);
+                // Keep non-overlapping phrases (0.05s tolerance for tiny lead-pad boundary overlap)
+                if (e_end <= p_start + 0.05 || e_start >= p_end - 0.05) {
+                    next.push_back(existing);
+                }
+            }
+        }
+        next.push_back(std::move(phrase));
+        std::sort(next.begin(), next.end(), [](const auto& a, const auto& b) {
+            return a->start_sec < b->start_sec;
+        });
+        publish(std::move(next));
+    }
+
+    size_t phrase_count() const noexcept {
+        auto cur = std::atomic_load_explicit(&active_, std::memory_order_acquire);
+        return cur ? cur->size() : 0;
+    }
+
     void publish_tempo_map(TempoMap map) {
         auto snapshot = std::make_shared<const TempoMap>(std::move(map));
         std::atomic_store_explicit(&tempo_map_, std::move(snapshot), std::memory_order_release);
