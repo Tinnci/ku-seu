@@ -4,12 +4,31 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0 or v0.2.0-dev.1)"
+        required: true
+        type: string
+      channel:
+        description: "Release channel: stable or dev"
+        required: false
+        default: "stable"
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0 or v0.2.0-rc.1)"
+        description: "Release tag (e.g. v0.1.0 or v0.2.0-dev.1)"
         required: true
         type: string
+      channel:
+        description: "Release channel"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - dev
 
 permissions:
   contents: write
@@ -23,28 +42,53 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - name: Checkout repository
+      - name: Checkout release ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
-      - name: Resolve & validate tag against VERSION (single source of truth)
+      - name: Resolve & validate tag, channel & VERSION (single source of truth)
         id: meta
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ -n "${{ inputs.tag }}" ]; then
             TAG="${{ inputs.tag }}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+
+          CHANNEL="${{ inputs.channel }}"
+          if [ -z "${CHANNEL}" ]; then
+            if [[ "${TAG}" == *-dev* ]]; then
+              CHANNEL="dev"
+            else
+              CHANNEL="stable"
+            fi
+          fi
+
           FILE_VER="$(tr -d '[:space:]' < VERSION)"
           if [ "${TAG}" != "v${FILE_VER}" ]; then
-            echo "::error::Tag '${TAG}' does not match VERSION file ('v${FILE_VER}'). Cut releases via ./scripts/cut_release.sh"
+            echo "::error::Tag '${TAG}' does not match VERSION file ('v${FILE_VER}'). Use Cut Release workflow or ./scripts/cut_release.sh"
             exit 1
           fi
+
+          if [ "${CHANNEL}" = "dev" ]; then
+            BUNDLE_NAME="ku-seu-dev"
+            BUNDLE_ID="com.kuseu.vst3.dev"
+          else
+            BUNDLE_NAME="ku-seu"
+            BUNDLE_ID="com.kuseu.vst3"
+          fi
+
           IS_PRE="false"
-          if [[ "${TAG}" == *-* ]]; then
+          if [[ "${TAG}" == *-* ]] || [ "${CHANNEL}" = "dev" ]; then
             IS_PRE="true"
           fi
+
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${FILE_VER}" >> "${GITHUB_OUTPUT}"
+          echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
+          echo "bundle_name=${BUNDLE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "bundle_id=${BUNDLE_ID}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
 
       - name: Install build dependencies (Homebrew)
@@ -67,27 +111,35 @@ jobs:
           git -C ref/vst3sdk submodule update --init --depth 1 \
             base pluginterfaces public.sdk cmake
 
-      - name: Configure & Build Release (arm64)
+      - name: Configure & Build Release (arm64, channel=${{ steps.meta.outputs.channel }})
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DKUSEU_CHANNEL="${{ steps.meta.outputs.channel }}" \
             -DVST3_SDK_ROOT="${GITHUB_WORKSPACE}/ref/vst3sdk"
           cmake --build build --parallel
 
       - name: Verify CTest, binary version, Info.plist & VST3 moduleinfo
         run: |
           VER="${{ steps.meta.outputs.version }}"
+          BUNDLE="build/VST3/Release/${{ steps.meta.outputs.bundle_name }}.vst3"
+          EXPECTED_ID="${{ steps.meta.outputs.bundle_id }}"
+
           ctest --test-dir build --output-on-failure
           test "$(./build/kuseu-cli --version)" = "kuseu-cli ${VER}"
-          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/VST3/Release/ku-seu.vst3/Contents/Info.plist)"
-          test "${PLIST_VER}" = "${VER}"
-          ./build/bin/Release/moduleinfotool -validate -path build/VST3/Release/ku-seu.vst3
 
-      - name: Code-sign ku-seu.vst3 (Developer ID or ad-hoc fallback)
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${BUNDLE}/Contents/Info.plist")"
+          PLIST_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${BUNDLE}/Contents/Info.plist")"
+          test "${PLIST_VER}" = "${VER}"
+          test "${PLIST_ID}" = "${EXPECTED_ID}"
+
+          ./build/bin/Release/moduleinfotool -validate -path "${BUNDLE}"
+
+      - name: Code-sign VST3 bundle (Developer ID or ad-hoc fallback)
         env:
           SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          BUNDLE="build/VST3/Release/ku-seu.vst3"
+          BUNDLE="build/VST3/Release/${{ steps.meta.outputs.bundle_name }}.vst3"
           if [ -n "${SIGN_ID}" ]; then
             codesign --force --deep --options runtime --timestamp --sign "${SIGN_ID}" "${BUNDLE}"
           else
@@ -98,9 +150,10 @@ jobs:
       - name: Create release archive & SHA256SUMS
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          STAGE="ku-seu-${TAG}-macos-arm64"
+          BNAME="${{ steps.meta.outputs.bundle_name }}"
+          STAGE="${BNAME}-${TAG}-macos-arm64"
           mkdir -p "${STAGE}"
-          cp -R build/VST3/Release/ku-seu.vst3 "${STAGE}/"
+          cp -R "build/VST3/Release/${BNAME}.vst3" "${STAGE}/"
           cp build/kuseu-cli "${STAGE}/"
           cp build/bin/Release/kuseu_ui_preview "${STAGE}/"
           cp LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md "${STAGE}/"
@@ -126,7 +179,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          ARCHIVE="ku-seu-${TAG}-macos-arm64.tar.gz"
+          BNAME="${{ steps.meta.outputs.bundle_name }}"
+          CHAN="${{ steps.meta.outputs.channel }}"
+          ARCHIVE="${BNAME}-${TAG}-macos-arm64.tar.gz"
+          TITLE="ku-seu ${TAG}"
+          if [ "${CHAN}" = "dev" ]; then
+            TITLE="ku-seu ${TAG} (Dev)"
+          fi
           FLAGS=()
           if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
             FLAGS+=(--prerelease)
@@ -138,5 +197,5 @@ jobs:
           fi
           gh release create "${TAG}" \
             "${ARCHIVE}" SHA256SUMS.txt \
-            --title "ku-seu ${TAG}" \
+            --title "${TITLE}" \
             "${FLAGS[@]}"

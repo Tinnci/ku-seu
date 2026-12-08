@@ -1,0 +1,128 @@
+name: Cut Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer version without 'v' prefix (e.g. 0.1.0, 0.2.0-rc.1, 0.2.0-dev.1)"
+        required: true
+        type: string
+      channel:
+        description: "Release channel (stable -> ku-seu.vst3, dev -> ku-seu-dev.vst3)"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - dev
+      dry_run:
+        description: "Preview only (do not commit, tag, or publish)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    name: Bump VERSION, Update CHANGELOG & Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.prep.outputs.tag }}
+      channel: ${{ inputs.channel }}
+    steps:
+      - name: Checkout main (full history for changelog)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Validate SemVer & prepare release metadata
+        id: prep
+        run: |
+          VER="${{ inputs.version }}"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer '${VER}'. Expected MAJOR.MINOR.PATCH[-prerelease]"
+            exit 1
+          fi
+          TAG="v${VER}"
+          if git rev-parse "${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag '${TAG}' already exists!"
+            exit 1
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Update VERSION & CHANGELOG.md
+        run: |
+          VER="${{ steps.prep.outputs.version }}"
+          TODAY="$(date -u +%Y-%m-%d)"
+          LAST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          RANGE="${LAST_TAG:+${LAST_TAG}..}HEAD"
+          COMMITS="$(git log "${RANGE}" --no-merges --pretty=format:"- %s (%h)")"
+
+          echo "=== Cut Release Preview ==="
+          echo "  Version : ${VER}"
+          echo "  Tag     : v${VER}"
+          echo "  Channel : ${{ inputs.channel }}"
+          echo "  Dry Run : ${{ inputs.dry_run }}"
+          echo "  Prev Tag: ${LAST_TAG:-<initial>}"
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo ""
+            echo "[dry-run] Commits to include:"
+            echo "${COMMITS}" | head -n 30
+            exit 0
+          fi
+
+          printf '%s\n' "${VER}" > VERSION
+
+          if ! grep -q "^## \[${VER}\]" CHANGELOG.md; then
+            python3 - "${VER}" "${TODAY}" "${COMMITS}" <<'PY'
+          import sys
+          from pathlib import Path
+
+          ver, today, commits = sys.argv[1], sys.argv[2], sys.argv[3]
+          p = Path("CHANGELOG.md")
+          text = p.read_text(encoding="utf-8")
+          marker = "## [Unreleased]\n"
+          section = f"## [{ver}] - {today}\n### Changed\n{commits}\n\n"
+          if marker in text:
+              text = text.replace(marker, marker + "\n" + section, 1)
+          else:
+              text = section + text
+          p.write_text(text, encoding="utf-8")
+          PY
+          fi
+
+      - name: Commit VERSION/CHANGELOG, create annotated tag & push
+        if: ${{ !inputs.dry_run }}
+        run: |
+          TAG="${{ steps.prep.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -n "$(git status --porcelain VERSION CHANGELOG.md)" ]; then
+            git add VERSION CHANGELOG.md
+            git commit -m "chore(release): cut ${TAG} (${{ inputs.channel }})"
+            git push origin main
+          fi
+
+          git tag -a "${TAG}" -m "ku-seu ${TAG} (${{ inputs.channel }})"
+          git push origin "${TAG}"
+
+  publish:
+    name: Build, Sign & Publish macOS arm64 Release
+    needs: cut
+    if: ${{ !inputs.dry_run }}
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.cut.outputs.tag }}
+      channel: ${{ needs.cut.outputs.channel }}
+    secrets: inherit
