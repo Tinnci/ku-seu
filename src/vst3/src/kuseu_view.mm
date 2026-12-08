@@ -22,6 +22,13 @@ struct Vertex2D {
     float r, g, b, a;
 };
 
+struct SdfVertex {
+    float x, y;
+    float u, v;
+    float r, g, b, a;
+    float inner_r; // 0 = filled circle, >0 = ring inner radius [0..1]
+};
+
 static NSString* const kMetalShaderSrc = @R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -41,6 +48,62 @@ vertex VertexOut vs_main(uint vid [[vertex_id]], const device float* data [[buff
 
 fragment float4 fs_main(VertexOut in [[stage_in]]) {
     return in.col;
+}
+
+struct BgOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex BgOut vs_timbre_bg(uint vid [[vertex_id]]) {
+    float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    BgOut o;
+    o.pos = float4(pts[vid], 0.0, 1.0);
+    o.uv = pts[vid] * 0.5 + 0.5;
+    o.uv.y = 1.0 - o.uv.y;
+    return o;
+}
+
+fragment float4 fs_timbre_bg(BgOut in [[stage_in]]) {
+    float2 uv = in.uv;
+    // Matte studio charcoal base (#1E2027)
+    float3 col = float3(0.118, 0.125, 0.152);
+    // Subtle volumetric stage-spotlight beams (Vocoflex atmospheric aesthetic)
+    float b1 = exp(-pow((uv.x * 0.85 - uv.y * 0.55 - 0.10) * 3.2, 2.0)) * 0.055;
+    float b2 = exp(-pow((uv.x * 0.70 + uv.y * 0.65 - 0.88) * 3.6, 2.0)) * 0.045;
+    float glow = exp(-dot(uv - float2(0.45, 0.48), uv - float2(0.45, 0.48)) * 3.8) * 0.050;
+    float vig = 1.0 - dot((uv - 0.5) * 1.15, (uv - 0.5) * 1.15) * 0.42;
+    col = (col + float3(b1 * 0.90, b1 * 0.95, b1 * 1.08)
+               + float3(b2 * 1.05, b2 * 0.95, b2 * 0.90)
+               + float3(glow * 0.85, glow * 0.92, glow * 1.05)) * clamp(vig, 0.65, 1.05);
+    return float4(col, 1.0);
+}
+
+struct SdfOut {
+    float4 pos [[position]];
+    float2 uv;
+    float4 col;
+    float inner_r;
+};
+
+vertex SdfOut vs_sdf(uint vid [[vertex_id]], const device float* data [[buffer(0)]]) {
+    SdfOut o;
+    uint b = vid * 9;
+    o.pos = float4(data[b + 0], data[b + 1], 0.0, 1.0);
+    o.uv = float2(data[b + 2], data[b + 3]);
+    o.col = float4(data[b + 4], data[b + 5], data[b + 6], data[b + 7]);
+    o.inner_r = data[b + 8];
+    return o;
+}
+
+fragment float4 fs_sdf(SdfOut in [[stage_in]]) {
+    float d = length(in.uv);
+    float aa = 0.07;
+    float outer_a = 1.0 - smoothstep(1.0 - aa, 1.0, d);
+    float inner_a = (in.inner_r > 0.001) ? smoothstep(in.inner_r - aa, in.inner_r, d) : 1.0;
+    float a = outer_a * inner_a * in.col.a;
+    if (a < 0.002) discard_fragment();
+    return float4(in.col.rgb, a);
 }
 )";
 
@@ -91,6 +154,8 @@ struct StudioSnapshot {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
     id<MTLRenderPipelineState> _pipeline;
+    id<MTLRenderPipelineState> _timbreBgPipeline;
+    id<MTLRenderPipelineState> _sdfPipeline;
     CAMetalLayer* _metalLayer;
 
     Steinberg::Vst::EditController* _controller;
@@ -135,6 +200,13 @@ struct StudioSnapshot {
     uint64_t _lastSeenRev;
     NSTimer* _syncTimer;
     std::vector<Vertex2D> _lastVerts;
+    std::vector<SdfVertex> _lastSdfVerts;
+    int _viewMode; // 0 = Piano Roll Studio, 1 = Vocoflex-style 2D Timbre Space
+    float _timbreCursorX; // normalized [0..1]
+    float _timbreCursorY; // normalized [0..1]
+    bool _draggingTimbreCursor;
+    bool _draggingTimbrePitch;
+    bool _realtimeMode;
     bool _dawConnected;
     bool _dawPlaying;
     double _dawBeat;
@@ -156,6 +228,7 @@ struct StudioSnapshot {
 }
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl;
 - (void)syncMetalDrawableSize;
+- (void)setViewMode:(int)mode;
 - (void)renderFrame;
 - (BOOL)saveScreenshotToPath:(NSString*)path;
 @end
@@ -206,6 +279,12 @@ struct StudioSnapshot {
         _choirPreset = "";
         _loudnessStd = "vocal_stem";
         _lastLufs = -16.0f;
+        _viewMode = 0;
+        _timbreCursorX = 0.405f;
+        _timbreCursorY = 0.475f;
+        _draggingTimbreCursor = false;
+        _draggingTimbrePitch = false;
+        _realtimeMode = true;
 
         const size_t nPts = kMaxBeats * kExprResolution;
         for (int l = 0; l < kNumExprLanes; ++l) {
@@ -282,6 +361,25 @@ struct StudioSnapshot {
                                  err ? [[err localizedDescription] UTF8String] : "nil");
                     std::fflush(stderr);
                 }
+
+                // Timbre Space volumetric spotlight background pipeline
+                MTLRenderPipelineDescriptor* bgDesc = [[MTLRenderPipelineDescriptor alloc] init];
+                bgDesc.vertexFunction = [lib newFunctionWithName:@"vs_timbre_bg"];
+                bgDesc.fragmentFunction = [lib newFunctionWithName:@"fs_timbre_bg"];
+                bgDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                _timbreBgPipeline = [_device newRenderPipelineStateWithDescriptor:bgDesc error:&err];
+
+                // Anti-aliased SDF circle & glowing ring pipeline
+                MTLRenderPipelineDescriptor* sdfDesc = [[MTLRenderPipelineDescriptor alloc] init];
+                sdfDesc.vertexFunction = [lib newFunctionWithName:@"vs_sdf"];
+                sdfDesc.fragmentFunction = [lib newFunctionWithName:@"fs_sdf"];
+                sdfDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                sdfDesc.colorAttachments[0].blendingEnabled = YES;
+                sdfDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                sdfDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                sdfDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                sdfDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+                _sdfPipeline = [_device newRenderPipelineStateWithDescriptor:sdfDesc error:&err];
             }
         }
 
@@ -1088,6 +1186,34 @@ struct StudioSnapshot {
     }
 }
 
+- (void)setViewMode:(int)mode {
+    _viewMode = (mode != 0) ? 1 : 0;
+    [self renderFrame];
+}
+
+- (void)updateTimbreMorphFromCursor {
+    // 5 timbre constellation centroids matching visual arcs:
+    // 0: Clear/Cyan (0.31, 0.42), 1: Warm/Amber (0.54, 0.46), 2: Falsetto/Violet (0.45, 0.72),
+    // 3: Growl/Rose (0.65, 0.30), 4: Operatic/Cobalt (0.76, 0.68)
+    static constexpr float kCx[5] = {0.31f, 0.54f, 0.45f, 0.65f, 0.76f};
+    static constexpr float kCy[5] = {0.42f, 0.46f, 0.72f, 0.30f, 0.68f};
+    float w[5], wsum = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        float dx = _timbreCursorX - kCx[i];
+        float dy = _timbreCursorY - kCy[i];
+        w[i] = std::exp(-(dx * dx + dy * dy) / (2.0f * 0.16f * 0.16f));
+        wsum += w[i];
+    }
+    for (int i = 0; i < 5; ++i) w[i] /= std::max(1e-5f, wsum);
+
+    // Map RBF weights to real vocal synthesis parameters
+    float tensionNorm = std::clamp(0.35f + 0.55f * w[1] + 0.45f * w[3] - 0.30f * w[2], 0.0f, 1.0f);
+    float breathNorm  = std::clamp(0.15f + 0.70f * w[2] - 0.15f * w[1], 0.0f, 1.0f);
+    [self syncMacroToVst:0 value:tensionNorm];
+    [self syncMacroToVst:1 value:breathNorm];
+    _statusBanner = "Timbre Space RBF Morph active (Auto-Rendering ANE...)";
+}
+
 - (void)mouseDown:(NSEvent*)event {
     [self commitInlineLyricEdit];
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
@@ -1095,6 +1221,51 @@ struct StudioSnapshot {
     const float H = static_cast<float>(self.bounds.size.height);
     float headerH, subBarH, laneH, footerH, keyW;
     [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
+
+    // Global View Switcher pill in top header: [Studio | Timbre] (x = 460..572 when W >= 920)
+    if (pt.y >= 10.0f && pt.y <= 36.0f && W >= 920.0f) {
+        if (pt.x >= 460.0f && pt.x < 516.0f) { _viewMode = 0; [self renderFrame]; return; }
+        if (pt.x >= 516.0f && pt.x < 572.0f) { _viewMode = 1; [self renderFrame]; return; }
+    }
+
+    // Vocoflex-style 2D Timbre Space interactive hit-testing
+    if (_viewMode == 1) {
+        // Header Realtime toggle (top-right pill)
+        if (pt.y >= 10.0f && pt.y <= 36.0f && pt.x >= W - 110.0f && pt.x <= W - 14.0f) {
+            _realtimeMode = !_realtimeMode;
+            [self renderFrame];
+            return;
+        }
+        // Header Latency / Quality cycle (W - 234 .. W - 118)
+        if (pt.y >= 10.0f && pt.y <= 36.0f && pt.x >= W - 234.0f && pt.x < W - 118.0f) {
+            _renderQuality = (_renderQuality + 1) % 4;
+            [self renderFrame];
+            return;
+        }
+        // Header Voice Hub menu
+        if (pt.y < headerH && pt.x >= 12.0f && pt.x < 340.0f) {
+            [self showVoiceHubMenuAtPoint:NSMakePoint(48.0f, headerH)];
+            return;
+        }
+        // Left vertical Pitch/Formant slider (x = 34..72, y = H*0.32 .. H*0.72)
+        if (pt.x >= 30.0f && pt.x <= 76.0f && pt.y >= H * 0.28f && pt.y <= H * 0.76f) {
+            _draggingTimbrePitch = true;
+            float norm = 1.0f - (static_cast<float>(pt.y) - H * 0.32f) / (H * 0.40f);
+            [self syncMacroToVst:3 value:std::clamp(norm, 0.0f, 1.0f)];
+            [self renderFrame];
+            return;
+        }
+        // Drag 2D Timbre Morph Cursor anywhere on canvas
+        if (pt.y >= headerH) {
+            _draggingTimbreCursor = true;
+            _timbreCursorX = std::clamp(static_cast<float>(pt.x) / W, 0.14f, 0.90f);
+            _timbreCursorY = std::clamp(static_cast<float>(pt.y) / H, 0.14f, 0.88f);
+            [self updateTimbreMorphFromCursor];
+            [self renderFrame];
+            return;
+        }
+        return;
+    }
 
     // 0. Header clicks: Voice Hub menu (Import WAV / Clone 5s / UTAU .oto / Save / Export MIDI)
     if (pt.y < headerH && pt.x >= 12.0f && pt.x < 340.0f) {
@@ -1264,6 +1435,20 @@ struct StudioSnapshot {
 - (void)mouseDragged:(NSEvent*)event {
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     const float W = static_cast<float>(self.bounds.size.width);
+    const float H = static_cast<float>(self.bounds.size.height);
+    if (_draggingTimbreCursor) {
+        _timbreCursorX = std::clamp(static_cast<float>(pt.x) / W, 0.14f, 0.90f);
+        _timbreCursorY = std::clamp(static_cast<float>(pt.y) / H, 0.14f, 0.88f);
+        [self updateTimbreMorphFromCursor];
+        [self renderFrame];
+        return;
+    }
+    if (_draggingTimbrePitch) {
+        float norm = 1.0f - (static_cast<float>(pt.y) - H * 0.32f) / (H * 0.40f);
+        [self syncMacroToVst:3 value:std::clamp(norm, 0.0f, 1.0f)];
+        [self renderFrame];
+        return;
+    }
     if (_draggingMacro >= 0) {
         float mx0 = 246.0f;
         float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
@@ -1306,13 +1491,15 @@ struct StudioSnapshot {
             "{\"id\":" + std::to_string(_selectedNote) + ",\"ratios\":[" + arr + "]}");
         _statusBanner = "Phoneme timing updated (Auto-Rendering ANE...)";
         [self scheduleAutoRenderAroundNote:_selectedNote];
-    } else if (_draggingLane || _draggingPitch) {
+    } else if (_draggingLane || _draggingPitch || _draggingTimbreCursor || _draggingTimbrePitch) {
         [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
     }
     _draggingLane = false;
     _draggingPitch = false;
     _draggingPhonemeSep = -1;
     _draggingMacro = -1;
+    _draggingTimbreCursor = false;
+    _draggingTimbrePitch = false;
 }
 
 - (void)scrollWheel:(NSEvent*)event {
@@ -1324,11 +1511,261 @@ struct StudioSnapshot {
     [self renderFrame];
 }
 
+- (void)encodeCurrentFrameToEncoder:(id<MTLRenderCommandEncoder>)enc {
+    if (_viewMode == 1 && _timbreBgPipeline) {
+        [enc setRenderPipelineState:_timbreBgPipeline];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [enc setRenderPipelineState:_pipeline];
+    if (!_lastVerts.empty()) {
+        id<MTLBuffer> vb = [_device newBufferWithBytes:_lastVerts.data()
+                                                length:_lastVerts.size() * sizeof(Vertex2D)
+                                               options:MTLResourceStorageModeShared];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_lastVerts.size()];
+    }
+    if (_sdfPipeline && !_lastSdfVerts.empty()) {
+        [enc setRenderPipelineState:_sdfPipeline];
+        id<MTLBuffer> sb = [_device newBufferWithBytes:_lastSdfVerts.data()
+                                                length:_lastSdfVerts.size() * sizeof(SdfVertex)
+                                               options:MTLResourceStorageModeShared];
+        [enc setVertexBuffer:sb offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_lastSdfVerts.size()];
+    }
+}
+
+- (void)renderTimbreSpaceW:(float)W H:(float)H {
+    std::vector<Vertex2D> verts;
+    std::vector<SdfVertex> sdfs;
+    verts.reserve(2048);
+    sdfs.reserve(2048);
+
+    auto to_ndc_x = [&](float x) { return (x / W) * 2.0f - 1.0f; };
+    auto to_ndc_y = [&](float y) { return 1.0f - (y / H) * 2.0f; };
+
+    auto push_seg = [&](float x0, float y0, float x1, float y1, float thick, float r, float g, float b, float a) {
+        float dx = x1 - x0, dy = y1 - y0;
+        float len = std::hypot(dx, dy);
+        if (len < 0.001f) return;
+        float nx = -dy / len * (thick * 0.5f), ny = dx / len * (thick * 0.5f);
+        float ax = to_ndc_x(x0 + nx), ay = to_ndc_y(y0 + ny);
+        float bx = to_ndc_x(x0 - nx), by = to_ndc_y(y0 - ny);
+        float cx = to_ndc_x(x1 + nx), cy = to_ndc_y(y1 + ny);
+        float dx2 = to_ndc_x(x1 - nx), dy2 = to_ndc_y(y1 - ny);
+        verts.push_back({ax, ay, r, g, b, a}); verts.push_back({cx, cy, r, g, b, a}); verts.push_back({bx, by, r, g, b, a});
+        verts.push_back({cx, cy, r, g, b, a}); verts.push_back({dx2, dy2, r, g, b, a}); verts.push_back({bx, by, r, g, b, a});
+    };
+
+    auto push_sdf_circle = [&](float cx, float cy, float rad, float r, float g, float b, float a, float inner_r = 0.0f) {
+        float x0 = to_ndc_x(cx - rad), x1 = to_ndc_x(cx + rad);
+        float y0 = to_ndc_y(cy - rad), y1 = to_ndc_y(cy + rad);
+        sdfs.push_back({x0, y0, -1.0f, -1.0f, r, g, b, a, inner_r});
+        sdfs.push_back({x1, y0,  1.0f, -1.0f, r, g, b, a, inner_r});
+        sdfs.push_back({x0, y1, -1.0f,  1.0f, r, g, b, a, inner_r});
+        sdfs.push_back({x1, y0,  1.0f, -1.0f, r, g, b, a, inner_r});
+        sdfs.push_back({x1, y1,  1.0f,  1.0f, r, g, b, a, inner_r});
+        sdfs.push_back({x0, y1, -1.0f,  1.0f, r, g, b, a, inner_r});
+    };
+
+    // 5 Timbre Constellation Curves (Vocoflex 2D Latent Voice Space)
+    struct Node { float x, y, r, g, b; int arc; };
+    std::vector<Node> nodes;
+    auto add_arc = [&](int arcId, float r, float g, float b, std::initializer_list<std::pair<float, float>> pts) {
+        for (auto [nx, ny] : pts) nodes.push_back({nx * W, ny * H, r, g, b, arcId});
+    };
+    // Arc 0: Cyan (Chiaki Clear / Bright)
+    add_arc(0, 0.34f, 0.84f, 0.98f, {
+        {0.355f,0.175f},{0.365f,0.205f},{0.368f,0.238f},{0.370f,0.275f},{0.358f,0.305f},
+        {0.342f,0.335f},{0.322f,0.365f},{0.305f,0.398f},{0.296f,0.435f},{0.290f,0.475f},
+        {0.292f,0.515f},{0.298f,0.555f},{0.308f,0.590f}
+    });
+    // Arc 1: Warm Amber (Broadway Belt / Warm)
+    add_arc(1, 0.96f, 0.62f, 0.28f, {
+        {0.488f,0.485f},{0.502f,0.455f},{0.512f,0.425f},{0.525f,0.398f},{0.542f,0.372f},
+        {0.562f,0.375f},{0.576f,0.395f},{0.574f,0.425f},{0.564f,0.455f},{0.552f,0.482f},
+        {0.538f,0.512f},{0.528f,0.545f},{0.512f,0.572f},{0.502f,0.592f}
+    });
+    // Arc 2: Violet (Airy Falsetto / Whisper)
+    add_arc(2, 0.56f, 0.48f, 0.98f, {
+        {0.382f,0.635f},{0.402f,0.648f},{0.422f,0.662f},{0.444f,0.678f},{0.466f,0.696f},
+        {0.488f,0.718f},{0.508f,0.742f},{0.528f,0.768f},{0.548f,0.798f},{0.566f,0.830f},
+        {0.580f,0.865f},{0.592f,0.900f}
+    });
+    // Arc 3: Dusty Rose (Rock Growl / Edge)
+    add_arc(3, 0.72f, 0.44f, 0.52f, {
+        {0.598f,0.238f},{0.620f,0.265f},{0.640f,0.298f},{0.658f,0.335f},{0.668f,0.375f},
+        {0.672f,0.420f},{0.674f,0.468f}
+    });
+    // Arc 4: Deep Cobalt (Operatic / Dark)
+    add_arc(4, 0.34f, 0.46f, 0.84f, {
+        {0.798f,0.605f},{0.768f,0.618f},{0.742f,0.642f},{0.722f,0.672f},{0.726f,0.708f},
+        {0.742f,0.742f},{0.766f,0.768f}
+    });
+
+    const float mx = _timbreCursorX * W;
+    const float my = _timbreCursorY * H;
+    const float sigma = std::min(W, H) * 0.21f;
+
+    // 1. Compute Gaussian RBF weights & draw constellation spine + gravity spokes
+    std::vector<float> weights(nodes.size(), 0.0f);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        float d = std::hypot(nodes[i].x - mx, nodes[i].y - my);
+        weights[i] = std::exp(-(d * d) / (2.0f * sigma * sigma));
+    }
+
+    // Draw spine lines connecting nodes within each arc
+    for (size_t i = 1; i < nodes.size(); ++i) {
+        if (nodes[i].arc == nodes[i - 1].arc) {
+            float wAvg = 0.5f * (weights[i] + weights[i - 1]);
+            float alpha = 0.16f + 0.55f * wAvg;
+            push_seg(nodes[i - 1].x, nodes[i - 1].y, nodes[i].x, nodes[i].y, 1.5f,
+                     nodes[i].r, nodes[i].g, nodes[i].b, alpha);
+        }
+    }
+
+    // Draw Vocoflex gravity spoke lines from cursor to active nearby nodes
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (weights[i] > 0.14f) {
+            float sa = std::clamp((weights[i] - 0.14f) * 0.72f, 0.04f, 0.52f);
+            push_seg(mx, my, nodes[i].x, nodes[i].y, 1.15f, nodes[i].r, nodes[i].g, nodes[i].b, sa);
+        }
+    }
+
+    // Draw SDF anti-aliased glowing constellation dots (bright near cursor, subtle when distant)
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        float act = std::clamp(weights[i] * 1.25f, 0.18f, 1.0f);
+        float rad = 6.0f + 1.8f * act;
+        if (act > 0.55f) {
+            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 1.75f, nodes[i].r, nodes[i].g, nodes[i].b, 0.16f * act, 0.0f);
+        }
+        push_sdf_circle(nodes[i].x, nodes[i].y, rad,
+                        nodes[i].r * (0.42f + 0.58f * act),
+                        nodes[i].g * (0.42f + 0.58f * act),
+                        nodes[i].b * (0.42f + 0.58f * act),
+                        0.45f + 0.55f * act, 0.0f);
+    }
+
+    // 2. Draw Glowing Directional Multi-Color Morph Cursor (Vocoflex signature ring!)
+    // Soft outer halo
+    push_sdf_circle(mx, my, 36.0f, 0.38f, 0.72f, 0.96f, 0.12f, 0.0f);
+    // Directional colored arc segments around cursor ring (24 segments blending nearest nodes by angle)
+    constexpr int kRingSegs = 24;
+    const float rMid = 20.5f;
+    for (int s = 0; s < kRingSegs; ++s) {
+        float a0 = static_cast<float>(s) / kRingSegs * 6.2831853f;
+        float a1 = static_cast<float>(s + 1) / kRingSegs * 6.2831853f;
+        float am = 0.5f * (a0 + a1);
+        float dirX = std::cos(am), dirY = std::sin(am);
+        float cr = 0.25f, cg = 0.45f, cb = 0.65f, csum = 0.15f;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (weights[i] < 0.10f) continue;
+            float dx = nodes[i].x - mx, dy = nodes[i].y - my;
+            float dl = std::max(1.0f, std::hypot(dx, dy));
+            float align = std::max(0.0f, (dx / dl) * dirX + (dy / dl) * dirY);
+            float kw = weights[i] * (0.25f + align * align * 2.4f);
+            cr += nodes[i].r * kw; cg += nodes[i].g * kw; cb += nodes[i].b * kw; csum += kw;
+        }
+        push_seg(mx + std::cos(a0) * rMid, my + std::sin(a0) * rMid,
+                 mx + std::cos(a1) * rMid, my + std::sin(a1) * rMid,
+                 4.2f, cr / csum, cg / csum, cb / csum, 0.96f);
+    }
+    // Dark inner ring cavity + crisp luminous center dot
+    push_sdf_circle(mx, my, 17.5f, 0.13f, 0.15f, 0.19f, 0.96f, 0.0f);
+    push_sdf_circle(mx, my, 6.2f, 0.92f, 0.95f, 0.98f, 0.98f, 0.0f);
+
+    // 3. Left Minimal Vertical Pitch / Formant Fader (emerald lower fill + circular white handle)
+    const float sx = 52.0f;
+    const float sy0 = H * 0.34f;
+    const float sy1 = H * 0.70f;
+    const float knobY = sy1 - _macros[3] * (sy1 - sy0);
+    push_seg(sx, sy0, sx, knobY, 1.8f, 0.48f, 0.52f, 0.60f, 0.70f);
+    push_seg(sx, knobY, sx, sy1, 2.2f, 0.34f, 0.86f, 0.52f, 0.95f);
+    push_sdf_circle(sx, knobY, 9.0f, 0.14f, 0.16f, 0.20f, 1.0f, 0.0f);
+    push_sdf_circle(sx, knobY, 9.5f, 0.88f, 0.92f, 0.96f, 0.92f, 0.76f);
+
+    // 4. Top-bar View Toggle Pill [Studio | Timbre] & Realtime Outline Pill
+    auto push_pill_outline = [&](float x, float y, float w, float h, float r, float g, float b, float a) {
+        push_seg(x, y, x + w, y, 1.0f, r, g, b, a);
+        push_seg(x, y + h, x + w, y + h, 1.0f, r, g, b, a);
+        push_seg(x, y, x, y + h, 1.0f, r, g, b, a);
+        push_seg(x + w, y, x + w, y + h, 1.0f, r, g, b, a);
+    };
+    if (W >= 920.0f) {
+        push_pill_outline(460.0f, 12.0f, 112.0f, 22.0f, 0.42f, 0.48f, 0.58f, 0.55f);
+        push_pill_outline(516.0f, 12.0f, 56.0f, 22.0f, 0.36f, 0.84f, 0.98f, 0.85f);
+    }
+    push_pill_outline(W - 104.0f, 12.0f, 84.0f, 22.0f,
+                      _realtimeMode ? 0.34f : 0.45f, _realtimeMode ? 0.88f : 0.48f, _realtimeMode ? 0.68f : 0.56f, 0.78f);
+
+    _lastVerts = std::move(verts);
+    _lastSdfVerts = std::move(sdfs);
+
+    [self syncMetalDrawableSize];
+    id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+    if (!drawable) return;
+
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = drawable.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.118, 0.125, 0.152, 1.0);
+
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [self encodeCurrentFrameToEncoder:enc];
+    [enc endEncoding];
+    [cb presentDrawable:drawable];
+    [cb commit];
+
+    // Minimalist Typography Overlay (Vocoflex ultra-clean studio header)
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _metalLayer.sublayers = nil;
+    auto add_txt = [&](NSString* s, CGRect f, CGFloat sz, NSColor* col, BOOL bold) {
+        CATextLayer* tl = [CATextLayer layer];
+        tl.string = s;
+        tl.fontSize = sz;
+        tl.font = (__bridge CFTypeRef)(bold ? [NSFont boldSystemFontOfSize:sz] : [NSFont systemFontOfSize:sz]);
+        tl.foregroundColor = col.CGColor;
+        tl.contentsScale = _metalLayer.contentsScale;
+        tl.truncationMode = kCATruncationEnd;
+        tl.frame = f;
+        [_metalLayer addSublayer:tl];
+    };
+
+    add_txt(@"ku-seu", CGRectMake(20, 13, 70, 20), 14, [NSColor colorWithWhite:0.94 alpha:1.0], YES);
+    add_txt(@"Timbre Space", CGRectMake(80, 16, 110, 16), 11, [NSColor colorWithWhite:0.58 alpha:1.0], NO);
+
+    if (W >= 920.0f) {
+        add_txt(@"Studio", CGRectMake(471, 16, 42, 15), 10, [NSColor colorWithWhite:0.62 alpha:1.0], NO);
+        add_txt(@"Timbre", CGRectMake(526, 16, 42, 15), 10, [NSColor colorWithRed:0.42 green:0.88 blue:1.0 alpha:1.0], YES);
+    }
+
+    NSArray<NSString*>* latLabels = @[@"Ultra 2-Step ▾", @"Lower Latency ▾", @"Balanced MQ ▾", @"Studio HQ ▾"];
+    add_txt(latLabels[_renderQuality % 4], CGRectMake(W - 224.0f, 16, 112, 15), 10.5, [NSColor colorWithWhite:0.78 alpha:1.0], NO);
+    add_txt(_realtimeMode ? @"Realtime" : @"Offline", CGRectMake(W - 86.0f, 16, 56, 15), 10.5,
+            _realtimeMode ? [NSColor colorWithRed:0.42 green:0.94 blue:0.74 alpha:1.0] : [NSColor colorWithWhite:0.70 alpha:1.0], NO);
+
+    // Subtle pitch readout under left fader + minimalist bottom hint
+    add_txt([NSString stringWithFormat:@"%+.1fst", (_macros[3] - 0.5f) * 24.0f],
+            CGRectMake(32, sy1 + 10, 48, 14), 9.5, [NSColor colorWithWhite:0.60 alpha:1.0], NO);
+    add_txt(@"Drag center cursor to morph Voice Colors (RBF)  ·  Click 'Studio' for Piano Roll  ·  Click 'ku-seu' to Clone 5s Ref",
+            CGRectMake(20, H - 24, W - 40, 14), 9.5, [NSColor colorWithWhite:0.48 alpha:1.0], NO);
+
+    [CATransaction commit];
+}
+
 - (void)renderFrame {
     if (!_metalLayer || !_pipeline || !_queue) return;
     const float W = static_cast<float>(self.bounds.size.width);
     const float H = static_cast<float>(self.bounds.size.height);
     if (W < 40.0f || H < 40.0f) return;
+
+    if (_viewMode == 1) {
+        [self renderTimbreSpaceW:W H:H];
+        return;
+    }
+    _lastSdfVerts.clear();
 
     float headerH, subBarH, laneH, footerH, keyW;
     [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
@@ -1393,6 +1830,12 @@ struct StudioSnapshot {
     // Singer avatar badge with anodized bezel
     push_bevel_rect(12, 9, 28, 28, 0.14f, 0.24f, 0.40f, 1.0f, 0.34f, 0.62f, 0.94f, 0.85f);
     push_rect(15, 12, 22, 22, 0.09f, 0.14f, 0.24f, 1.0f);
+
+    // Global View Switcher pill in Studio header: [Studio | Timbre]
+    if (W >= 920.0f) {
+        push_bevel_rect(460.0f, 11.0f, 56.0f, 24.0f, 0.16f, 0.36f, 0.58f, 1.0f);
+        push_bevel_rect(516.0f, 11.0f, 56.0f, 24.0f, 0.09f, 0.10f, 0.13f, 1.0f);
+    }
 
     // 12-Segment Pro-Audio Stereo LED Peak VU Meter (L/R) beside ANE badge
     if (W >= 820.0f) {
@@ -1750,6 +2193,11 @@ struct StudioSnapshot {
                 CGRectMake(x + 6, headerH + 8, mw - 10, 14), 10, [NSColor colorWithWhite:0.90 alpha:1.0], YES);
     }
 
+    if (W >= 920.0f) {
+        add_txt(@"Studio", CGRectMake(471, 16, 40, 14), 9.5, [NSColor whiteColor], YES);
+        add_txt(@"Timbre", CGRectMake(526, 16, 42, 14), 9.5, [NSColor colorWithWhite:0.65 alpha:1.0], NO);
+    }
+
     // Live Broadcast LUFS badge right beside the 12-segment dBFS LED meter
     if (W >= 820.0f) {
         NSString* stdTag = (_loudnessStd == "ebu_r128") ? @"R128"
@@ -1899,14 +2347,7 @@ struct StudioSnapshot {
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-    [enc setRenderPipelineState:_pipeline];
-    if (!_lastVerts.empty()) {
-        id<MTLBuffer> vb = [_device newBufferWithBytes:_lastVerts.data()
-                                                length:_lastVerts.size() * sizeof(Vertex2D)
-                                               options:MTLResourceStorageModeShared];
-        [enc setVertexBuffer:vb offset:0 atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_lastVerts.size()];
-    }
+    [self encodeCurrentFrameToEncoder:enc];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -2017,6 +2458,12 @@ bool KuSeuMetalView::save_screenshot(const char* png_path) {
     if (!ns_view_ || !png_path) return false;
     KuSeuVocalStudioView* view = (__bridge KuSeuVocalStudioView*)ns_view_;
     return [view saveScreenshotToPath:[NSString stringWithUTF8String:png_path]] == YES;
+}
+
+void KuSeuMetalView::set_view_mode(int mode) {
+    if (!ns_view_) return;
+    KuSeuVocalStudioView* view = (__bridge KuSeuVocalStudioView*)ns_view_;
+    [view setViewMode:mode];
 }
 
 } // namespace kuseu::vst3

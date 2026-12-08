@@ -25,6 +25,8 @@ public:
 
     // Captures a pixel-accurate Retina PNG screenshot of the live Metal + CoreAnimation view.
     bool save_screenshot(const char* png_path);
+    // Switch active view mode: 0 = Piano Roll Studio, 1 = Vocoflex-style 2D Timbre Space
+    void set_view_mode(int mode);
 
 private:
     Steinberg::Vst::EditController* controller_ = nullptr;

@@ -10,9 +10,12 @@
 
 int main(int argc, const char** argv) {
     const char* screenshot_path = nullptr;
+    int view_mode = 0;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--screenshot") == 0) {
             screenshot_path = argv[i + 1];
+        } else if (std::strcmp(argv[i], "--view") == 0 && std::strcmp(argv[i + 1], "timbre") == 0) {
+            view_mode = 1;
         }
     }
     @autoreleasepool {
@@ -46,6 +49,7 @@ int main(int argc, const char** argv) {
 
         auto* view = new kuseu::vst3::KuSeuMetalView(nullptr);
         view->attached((__bridge void*)win.contentView, Steinberg::kPlatformTypeNSView);
+        if (view_mode != 0) view->set_view_mode(view_mode);
 
         if (screenshot_path) {
             bool ok = view->save_screenshot(screenshot_path);

@@ -11,13 +11,15 @@
 
 ![ku-seu Metal Vocal Studio UI](docs/screenshot.png)
 
+![ku-seu 2D Metal Timbre Space (Vocoflex-style RBF Voice Color Morphing)](docs/screenshot_timbre.png)
+
 ---
 
 ## Highlights
 
 - **Direct Apple Neural Engine (ANE) Execution (No CoreML Overhead)** — Compiles DiffSinger acoustic diffusion (6-layer 768ch LynxNet2) and NSF-HiFiGAN vocoder subgraphs directly into **MIL 1.3** programs executed via `_ANEInMemoryModel` with 64-byte-aligned `IOSurface` FP16 DMA transfers, paired with Apple Accelerate (`vDSP`) for harmonic NSF source generation.
-- **In-Process Native VST3 Instrument (`ku-seu.vst3`)** — Runs directly inside DAWs (verified in **Ableton Live 13**) with lock-free phrase audio swapping synchronized to `ProcessContext::projectTimeMusic`, 7 automatable VST3 parameters, and `getState()`/`setState()` persistence.
-- **Native Metal Vocal Studio UI** — 60 fps Cocoa + Metal piano roll featuring proportional consonant/vowel phoneme strips with draggable timing boundaries, gold F0 + vibrato curves, 4 paintable expression lanes (*Tension*, *Breathiness*, *Dynamics*, *Gender*), inline lyric & phoneme editors, and 4 Hz live sync with the agent server.
+- **In-Process Native VST3 Instrument (`ku-seu.vst3`)** — Runs directly inside DAWs (verified in **Ableton Live 13**) with lock-free phrase audio swapping synchronized to `ProcessContext::projectTimeMusic`, 10 automatable VST3 parameters, and `getState()`/`setState()` persistence.
+- **Native Metal Vocal Studio & 2D Timbre Space UI** — 60 fps Cocoa + Metal interface with a `Studio | Timbre` header switcher: switch seamlessly between the **Studio Piano Roll** (proportional consonant/vowel phoneme strips, gold F0 + vibrato curves, 7 expression lanes) and the **2D Timbre Space** (volumetric stage-spotlight shader, SDF anti-aliased timbre constellation curves, Gaussian RBF gravity spokes, directional multi-color morph cursor, and vertical Pitch/Formant fader).
 - **OpenUtau Voicebank & `.ustx` Parity** — Directly loads existing OpenUtau DiffSinger voicebanks (`character.yaml`, `dsconfig.yaml`, `dsvocoder/vocoder.yaml`, `phonemes.json`, `dictionary-*.txt`) and `.ustx` projects, with 14-language G2P lookup, `+` multi-syllable continuation splitting, explicit `[en/s en/ah m]` overrides, per-phoneme `duration_ratio`, and vocal articulation presets (`belting`, `legato`, `staccato`, `breathy`, `whisper`, `operatic`).
 - **Agentic-First Vocal Control (`kuseu-cli` + HTTP/JSON `:59990`)** — Zero-dependency localhost HTTP/JSON API embedded in both `ku-seu.vst3` and `kuseu_ui_preview`, enabling AI agents or scripts to inspect singers, edit lyrics/phonemes, tune phoneme timing ratios, apply vocal presets, and trigger ANE renders deterministically.
 
