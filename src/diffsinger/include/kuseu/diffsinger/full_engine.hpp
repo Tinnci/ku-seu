@@ -7,10 +7,14 @@
 #include "kuseu/dsp/broadcast_loudness.hpp"
 #include "kuseu/dsp/phrase_buffer.hpp"
 
+#include <cstdint>
 #include <filesystem>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace kuseu::diffsinger {
@@ -55,6 +59,7 @@ struct FullSynthStats {
     bool has_dur_predictor = false;
     bool has_pitch_predictor = false;
     bool has_variance_predictor = false;
+    bool pred_cache_hit = false;
     dsp::AudioQualityReport audio_quality{};
 };
 
@@ -94,6 +99,18 @@ public:
         FullSynthStats* out_stats = nullptr);
 
 private:
+    struct PredictorCacheEntry {
+        bool has_dur = false;
+        bool has_pitch = false;
+        bool has_var = false;
+        std::vector<float> dur_pred;     // Raw dsdur ph_dur_pred per phoneme token
+        std::vector<float> pitch_delta;  // Clamped dspitch MIDI delta per frame
+        std::vector<float> breath_pred;  // Raw dsvariance breathiness_pred (dB) per frame
+        std::vector<float> tension_pred; // Raw dsvariance tension_pred per frame
+    };
+
+    static constexpr size_t kMaxPredCacheEntries = 64;
+
     struct OrtImpl;
     std::unique_ptr<OrtImpl> ort_;
     VoicebankConfig vb_{};
@@ -102,6 +119,9 @@ private:
     AneVocoder ane_vocoder_;
     std::vector<float> spk_embed_;
     std::unordered_map<std::string, std::vector<float>> voice_color_embeds_;
+    mutable std::mutex pred_cache_mutex_;
+    std::list<std::pair<uint64_t, PredictorCacheEntry>> pred_cache_lru_;
+    std::unordered_map<uint64_t, std::list<std::pair<uint64_t, PredictorCacheEntry>>::iterator> pred_cache_index_;
 };
 
 } // namespace kuseu::diffsinger

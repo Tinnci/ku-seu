@@ -36,6 +36,9 @@ public:
     // Revision counter incremented whenever notes/phonemes/render change (for UI auto-refresh)
     uint64_t revision() const noexcept { return revision_.load(std::memory_order_acquire); }
 
+    // Lock-free RT-safe render preemption counter (called from VST3 audio thread on knob turns)
+    uint64_t cancel_renders() noexcept { return render_gen_.fetch_add(1, std::memory_order_acq_rel) + 1; }
+
     std::mutex& mutex() noexcept { return mu_; }
     diffsinger::UstxProject& project_locked() noexcept { return project_; }
     const diffsinger::FullSynthStats& last_stats_locked() const noexcept { return last_stats_; }
@@ -69,6 +72,7 @@ private:
     diffsinger::FullSynthStats last_stats_{};
     dsp::LockFreePhraseTimeline timeline_;
     std::atomic<uint64_t> revision_{0};
+    std::atomic<uint64_t> render_gen_{0};
 
     std::atomic<bool> daw_connected_{false};
     std::atomic<bool> daw_playing_{false};

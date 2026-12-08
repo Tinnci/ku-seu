@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 
 #ifdef KUSEU_HAS_ONNXRUNTIME
@@ -98,6 +99,81 @@ std::filesystem::path resolve_linguistic_onnx(const std::filesystem::path& subdi
     return {};
 }
 
+// Deterministic 64-bit FNV-1a hash over phrase note topology & timing for predictor caching.
+// Intentionally excludes live-tweakable global knobs (params.*_offset, pitch_shift_semitones,
+// diffusion_steps, solver, voice_color_*) so knob/Timbre-Space tweaks hit the cache 100%.
+uint64_t compute_predictor_cache_key(const std::vector<UstxNote>& notes,
+                                     const GlobalSynthParams& params,
+                                     const dsp::TempoMap& tmap) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_bytes = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
+    auto mix_i64 = [&](int64_t v) { mix_bytes(&v, sizeof(v)); };
+    auto mix_i32 = [&](int32_t v) { mix_bytes(&v, sizeof(v)); };
+    auto mix_bool = [&](bool v) {
+        const uint8_t b = v ? 1u : 0u;
+        mix_bytes(&b, sizeof(b));
+    };
+    auto mix_f32 = [&](float v) {
+        if (v == 0.0f) v = 0.0f; // canonicalize -0.0f
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        mix_bytes(&bits, sizeof(bits));
+    };
+    auto mix_f64 = [&](double v) {
+        if (v == 0.0) v = 0.0; // canonicalize -0.0
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        mix_bytes(&bits, sizeof(bits));
+    };
+    auto mix_str = [&](const std::string& s) {
+        mix_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) mix_bytes(s.data(), s.size());
+    };
+
+    mix_f64(params.bpm);
+    mix_bool(params.has_tempo_map);
+    if (params.has_tempo_map) {
+        const auto& evs = tmap.events();
+        mix_u64(static_cast<uint64_t>(evs.size()));
+        for (const auto& e : evs) {
+            mix_i64(e.position_ticks);
+            mix_f64(e.bpm);
+        }
+    }
+
+    mix_u64(static_cast<uint64_t>(notes.size()));
+    for (const auto& n : notes) {
+        mix_i64(n.position_ticks);
+        mix_i64(n.duration_ticks);
+        mix_i32(static_cast<int32_t>(n.midi_note));
+        mix_str(n.lyric);
+        mix_bool(n.has_phoneme_override);
+        mix_u64(static_cast<uint64_t>(n.phonemes.size()));
+        for (const auto& ph : n.phonemes) {
+            mix_str(ph.symbol);
+            mix_f32(ph.duration_ratio);
+            mix_f32(ph.offset_ms);
+            mix_bool(ph.is_vowel);
+        }
+        mix_i32(static_cast<int32_t>(n.delivery));
+        mix_f32(n.pitch_offset);
+        mix_f32(n.vibrato_depth);
+        mix_f32(n.vibrato_rate_hz);
+        mix_f32(n.tension);
+        mix_f32(n.breathiness);
+        mix_f32(n.gender);
+        mix_f32(n.velocity);
+    }
+    return h;
+}
+
 } // namespace
 
 FullDiffSingerEngine::FullDiffSingerEngine() : ort_(std::make_unique<OrtImpl>()) {}
@@ -107,6 +183,11 @@ bool FullDiffSingerEngine::load(const std::filesystem::path& voicebank_dir,
                                 const std::filesystem::path& compiled_ane_vocoder_dir,
                                 const std::filesystem::path& compiled_ane_acoustic_dir) {
     namespace fs = std::filesystem;
+    {
+        std::lock_guard<std::mutex> lock(pred_cache_mutex_);
+        pred_cache_lru_.clear();
+        pred_cache_index_.clear();
+    }
     auto vb_opt = load_voicebank(voicebank_dir);
     if (!vb_opt) {
         KUSEU_LOG(Error, "ds", "voicebank_load_failed", voicebank_dir.string());
@@ -415,120 +496,157 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     bool used_dur_pred = false;
     bool used_pitch_pred = false;
     bool used_var_pred = false;
+    bool pred_cache_hit = false;
     double dur_pred_ms = 0.0;
     double pitch_pred_ms = 0.0;
     double var_pred_ms = 0.0;
 
 #ifdef KUSEU_HAS_ONNXRUNTIME
+    const bool pitch_predictor_loaded =
+        params.use_neural_predictors && ort_ && ort_->pitch_ling_sess && ort_->pitch_sess;
+    const bool var_predictor_loaded =
+        params.use_neural_predictors && ort_ && ort_->variance_ling_sess && ort_->variance_sess;
+    const bool any_predictor_enabled = dur_predictor_ready || pitch_predictor_loaded || var_predictor_loaded;
+
+    uint64_t pred_cache_key = 0;
+    PredictorCacheEntry cached_pred{};
+    bool cache_entry_dirty = false;
+    if (any_predictor_enabled) {
+        pred_cache_key = compute_predictor_cache_key(notes, params, tmap);
+        std::lock_guard<std::mutex> lock(pred_cache_mutex_);
+        if (auto it = pred_cache_index_.find(pred_cache_key); it != pred_cache_index_.end()) {
+            pred_cache_lru_.splice(pred_cache_lru_.begin(), pred_cache_lru_, it->second);
+            cached_pred = it->second->second;
+            pred_cache_hit = true;
+        }
+    }
+
+    // Helper to apply raw dsdur phoneme duration predictions while preserving exact TempoMap note_frames
+    auto apply_dur_pred = [&](const float* pred, size_t pred_n) -> bool {
+        size_t expected_tok = 0;
+        for (const auto& w : words) expected_tok += w.slots.size();
+        bool all_finite = (pred_n == expected_tok);
+        for (size_t i = 0; all_finite && i < pred_n; ++i) {
+            if (!std::isfinite(pred[i])) all_finite = false;
+        }
+        if (!all_finite) return false;
+        size_t tok_off = 0;
+        for (auto& w : words) {
+            const size_t k = w.slots.size();
+            if (!w.is_silence && w.note_index >= 0 &&
+                !notes[static_cast<size_t>(w.note_index)].has_phoneme_override && k > 1) {
+                std::vector<float> weights(k, 1.0f);
+                float wsum = 0.0f;
+                for (size_t i = 0; i < k; ++i) {
+                    weights[i] = std::max(0.5f, pred[tok_off + i]);
+                    wsum += weights[i];
+                }
+                if (wsum > 1e-4f) {
+                    std::vector<int> nf(k, 1);
+                    int sum_nf = 0;
+                    for (size_t i = 0; i < k; ++i) {
+                        nf[i] = std::max(1, static_cast<int>(std::lround(w.total_frames * (weights[i] / wsum))));
+                        sum_nf += nf[i];
+                    }
+                    size_t primary_v = k - 1;
+                    for (size_t i = 0; i < k; ++i) {
+                        if (w.slots[i].is_vowel) { primary_v = i; break; }
+                    }
+                    // Rebalance rounding delta while keeping every phoneme >= 1 frame
+                    while (sum_nf < w.total_frames) {
+                        nf[primary_v] += 1;
+                        sum_nf += 1;
+                    }
+                    while (sum_nf > w.total_frames) {
+                        size_t best = primary_v;
+                        if (nf[best] <= 1) {
+                            for (size_t i = 0; i < k; ++i) {
+                                if (nf[i] > nf[best]) best = i;
+                            }
+                        }
+                        if (nf[best] <= 1) break;
+                        nf[best] -= 1;
+                        sum_nf -= 1;
+                    }
+                    if (sum_nf == w.total_frames) {
+                        w.slot_frames = std::move(nf);
+                    }
+                }
+            }
+            tok_off += k;
+        }
+        return true;
+    };
+
     // P1-1 Stage 1: Neural Phoneme Duration Predictor (linguistic-dur.onnx + dur.onnx)
     // Normalizes predicted phoneme durations per note to preserve EXACT TempoMap note_frames (ZERO timeline drift).
     if (dur_predictor_ready) {
-        try {
-            const auto t_d0 = std::chrono::steady_clock::now();
-            Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-            std::vector<int64_t> d_toks, d_langs, d_midi, w_div, w_dur;
-            for (const auto& w : words) {
-                w_div.push_back(static_cast<int64_t>(w.slots.size()));
-                w_dur.push_back(static_cast<int64_t>(w.total_frames));
-                for (const auto& s : w.slots) {
-                    d_toks.push_back(phonemizer_.phoneme_id(s.symbol));
-                    d_langs.push_back(lang_id_for_sym(s.symbol));
-                    const bool is_rest = w.is_silence || s.symbol == "SP" || s.symbol == "AP";
-                    const int64_t m = is_rest ? 0 : std::clamp<int64_t>(
-                        static_cast<int64_t>(std::llround(w.target_midi)), 1, 127);
-                    d_midi.push_back(m);
-                }
-            }
-            const int64_t n_tok = static_cast<int64_t>(d_toks.size());
-            const int64_t n_w = static_cast<int64_t>(w_div.size());
-            const int64_t tok_s[2] = {1, n_tok};
-            const int64_t w_s[2] = {1, n_w};
-
-            std::vector<Ort::Value> ling_in;
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, d_toks.data(), d_toks.size(), tok_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, d_langs.data(), d_langs.size(), tok_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, w_div.data(), w_div.size(), w_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, w_dur.data(), w_dur.size(), w_s, 2));
-            const char* ling_in_names[] = {"tokens", "languages", "word_div", "word_dur"};
-            const char* ling_out_names[] = {"encoder_out", "x_masks"};
-            auto ling_out = ort_->dur_ling_sess->Run(
-                Ort::RunOptions{nullptr}, ling_in_names, ling_in.data(), 4, ling_out_names, 2);
-
-            const auto& emb = ort_->dur_spk_embed.empty() ? spk_embed_ : ort_->dur_spk_embed;
-            const size_t emb_dim = emb.size();
-            std::vector<float> dur_spk(static_cast<size_t>(n_tok) * emb_dim);
-            for (int64_t t = 0; t < n_tok; ++t) {
-                std::copy(emb.begin(), emb.end(), dur_spk.begin() + static_cast<size_t>(t) * emb_dim);
-            }
-            const int64_t spk_s[3] = {1, n_tok, static_cast<int64_t>(emb_dim)};
-            std::vector<Ort::Value> dur_in;
-            dur_in.push_back(std::move(ling_out[0]));
-            dur_in.push_back(std::move(ling_out[1]));
-            dur_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, d_midi.data(), d_midi.size(), tok_s, 2));
-            dur_in.push_back(Ort::Value::CreateTensor<float>(mem, dur_spk.data(), dur_spk.size(), spk_s, 3));
-            const char* dur_in_names[] = {"encoder_out", "x_masks", "ph_midi", "spk_embed"};
-            const char* dur_out_names[] = {"ph_dur_pred"};
-            auto dur_out = ort_->dur_sess->Run(
-                Ort::RunOptions{nullptr}, dur_in_names, dur_in.data(), 4, dur_out_names, 1);
-
-            const float* pred = dur_out[0].GetTensorData<float>();
-            const size_t pred_n = dur_out[0].GetTensorTypeAndShapeInfo().GetElementCount();
-            bool all_finite = (pred_n == static_cast<size_t>(n_tok));
-            for (size_t i = 0; all_finite && i < pred_n; ++i) {
-                if (!std::isfinite(pred[i])) all_finite = false;
-            }
-            if (all_finite) {
-                size_t tok_off = 0;
-                for (auto& w : words) {
-                    const size_t k = w.slots.size();
-                    if (!w.is_silence && w.note_index >= 0 &&
-                        !notes[static_cast<size_t>(w.note_index)].has_phoneme_override && k > 1) {
-                        std::vector<float> weights(k, 1.0f);
-                        float wsum = 0.0f;
-                        for (size_t i = 0; i < k; ++i) {
-                            weights[i] = std::max(0.5f, pred[tok_off + i]);
-                            wsum += weights[i];
-                        }
-                        if (wsum > 1e-4f) {
-                            std::vector<int> nf(k, 1);
-                            int sum_nf = 0;
-                            for (size_t i = 0; i < k; ++i) {
-                                nf[i] = std::max(1, static_cast<int>(std::lround(w.total_frames * (weights[i] / wsum))));
-                                sum_nf += nf[i];
-                            }
-                            size_t primary_v = k - 1;
-                            for (size_t i = 0; i < k; ++i) {
-                                if (w.slots[i].is_vowel) { primary_v = i; break; }
-                            }
-                            // Rebalance rounding delta while keeping every phoneme >= 1 frame
-                            while (sum_nf < w.total_frames) {
-                                nf[primary_v] += 1;
-                                sum_nf += 1;
-                            }
-                            while (sum_nf > w.total_frames) {
-                                size_t best = primary_v;
-                                if (nf[best] <= 1) {
-                                    for (size_t i = 0; i < k; ++i) {
-                                        if (nf[i] > nf[best]) best = i;
-                                    }
-                                }
-                                if (nf[best] <= 1) break;
-                                nf[best] -= 1;
-                                sum_nf -= 1;
-                            }
-                            if (sum_nf == w.total_frames) {
-                                w.slot_frames = std::move(nf);
-                            }
-                        }
+        if (pred_cache_hit && cached_pred.has_dur &&
+            apply_dur_pred(cached_pred.dur_pred.data(), cached_pred.dur_pred.size())) {
+            used_dur_pred = true;
+            dur_pred_ms = 0.0;
+        } else {
+            try {
+                const auto t_d0 = std::chrono::steady_clock::now();
+                Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                std::vector<int64_t> d_toks, d_langs, d_midi, w_div, w_dur;
+                for (const auto& w : words) {
+                    w_div.push_back(static_cast<int64_t>(w.slots.size()));
+                    w_dur.push_back(static_cast<int64_t>(w.total_frames));
+                    for (const auto& s : w.slots) {
+                        d_toks.push_back(phonemizer_.phoneme_id(s.symbol));
+                        d_langs.push_back(lang_id_for_sym(s.symbol));
+                        const bool is_rest = w.is_silence || s.symbol == "SP" || s.symbol == "AP";
+                        const int64_t m = is_rest ? 0 : std::clamp<int64_t>(
+                            static_cast<int64_t>(std::llround(w.target_midi)), 1, 127);
+                        d_midi.push_back(m);
                     }
-                    tok_off += k;
                 }
-                used_dur_pred = true;
+                const int64_t n_tok = static_cast<int64_t>(d_toks.size());
+                const int64_t n_w = static_cast<int64_t>(w_div.size());
+                const int64_t tok_s[2] = {1, n_tok};
+                const int64_t w_s[2] = {1, n_w};
+
+                std::vector<Ort::Value> ling_in;
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, d_toks.data(), d_toks.size(), tok_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, d_langs.data(), d_langs.size(), tok_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, w_div.data(), w_div.size(), w_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, w_dur.data(), w_dur.size(), w_s, 2));
+                const char* ling_in_names[] = {"tokens", "languages", "word_div", "word_dur"};
+                const char* ling_out_names[] = {"encoder_out", "x_masks"};
+                auto ling_out = ort_->dur_ling_sess->Run(
+                    Ort::RunOptions{nullptr}, ling_in_names, ling_in.data(), 4, ling_out_names, 2);
+
+                const auto& emb = ort_->dur_spk_embed.empty() ? spk_embed_ : ort_->dur_spk_embed;
+                const size_t emb_dim = emb.size();
+                std::vector<float> dur_spk(static_cast<size_t>(n_tok) * emb_dim);
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    std::copy(emb.begin(), emb.end(), dur_spk.begin() + static_cast<size_t>(t) * emb_dim);
+                }
+                const int64_t spk_s[3] = {1, n_tok, static_cast<int64_t>(emb_dim)};
+                std::vector<Ort::Value> dur_in;
+                dur_in.push_back(std::move(ling_out[0]));
+                dur_in.push_back(std::move(ling_out[1]));
+                dur_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, d_midi.data(), d_midi.size(), tok_s, 2));
+                dur_in.push_back(Ort::Value::CreateTensor<float>(mem, dur_spk.data(), dur_spk.size(), spk_s, 3));
+                const char* dur_in_names[] = {"encoder_out", "x_masks", "ph_midi", "spk_embed"};
+                const char* dur_out_names[] = {"ph_dur_pred"};
+                auto dur_out = ort_->dur_sess->Run(
+                    Ort::RunOptions{nullptr}, dur_in_names, dur_in.data(), 4, dur_out_names, 1);
+
+                const float* pred = dur_out[0].GetTensorData<float>();
+                const size_t pred_n = dur_out[0].GetTensorTypeAndShapeInfo().GetElementCount();
+                if (apply_dur_pred(pred, pred_n)) {
+                    cached_pred.dur_pred.assign(pred, pred + pred_n);
+                    cached_pred.has_dur = true;
+                    cache_entry_dirty = true;
+                    used_dur_pred = true;
+                }
+                dur_pred_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_d0).count();
+            } catch (const std::exception& ex) {
+                KUSEU_LOG(Warn, "ds", "dur_predictor_fallback", ex.what());
             }
-            dur_pred_ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - t_d0).count();
-        } catch (const std::exception& ex) {
-            KUSEU_LOG(Warn, "ds", "dur_predictor_fallback", ex.what());
         }
     }
 #endif
@@ -662,157 +780,212 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
 #ifdef KUSEU_HAS_ONNXRUNTIME
     static_assert(sizeof(bool) == sizeof(uint8_t), "ORT bool tensor assumes 1-byte bool");
     // P1-1 Stage 2: Neural Pitch Predictor (linguistic-pitch.onnx + pitch.onnx)
-    if (params.use_neural_predictors && ort_ && ort_->pitch_ling_sess && ort_->pitch_sess && num_frames > 0) {
-        try {
-            const auto t_p0 = std::chrono::steady_clock::now();
-            Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-            const int64_t tok_s[2] = {1, num_tokens};
-            const int64_t frm_s[2] = {1, num_frames};
-            const int64_t note_s[2] = {1, static_cast<int64_t>(note_midi_vec.size())};
-
-            std::vector<Ort::Value> ling_in;
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, tokens.data(), tokens.size(), tok_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, langs.data(), langs.size(), tok_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
-            const char* ling_in_names[] = {"tokens", "languages", "ph_dur"};
-            const char* ling_out_names[] = {"encoder_out", "x_masks"};
-            auto ling_out = ort_->pitch_ling_sess->Run(
-                Ort::RunOptions{nullptr}, ling_in_names, ling_in.data(), 3, ling_out_names, 2);
-
-            std::vector<float> expr_frames(static_cast<size_t>(num_frames), 0.0f);
-            std::vector<uint8_t> retake_pitch(static_cast<size_t>(num_frames), 0);
+    if (pitch_predictor_loaded && num_frames > 0) {
+        if (pred_cache_hit && cached_pred.has_pitch &&
+            cached_pred.pitch_delta.size() == static_cast<size_t>(num_frames)) {
             for (int f = 0; f < num_frames; ++f) {
-                if (allow_pitch_pred[static_cast<size_t>(f)]) {
-                    expr_frames[static_cast<size_t>(f)] = 0.85f;
-                    retake_pitch[static_cast<size_t>(f)] = 1;
-                }
+                const size_t idx = static_cast<size_t>(f);
+                if (!allow_pitch_pred[idx]) continue;
+                const float midi_f = std::clamp(
+                    base_midi_frames[idx] + cached_pred.pitch_delta[idx] + vib_growl_offsets[idx], 24.0f, 108.0f);
+                active_midi_frames[idx] = midi_f;
+                const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);
+                f0_frames[idx] = hz;
+                f0_voc[idx] = unvoiced_frames[idx] ? 0.0f : hz;
             }
-            const auto& emb = ort_->pitch_spk_embed.empty() ? spk_embed_ : ort_->pitch_spk_embed;
-            const size_t emb_dim = emb.size();
-            std::vector<float> p_spk(static_cast<size_t>(num_frames) * emb_dim);
-            for (int f = 0; f < num_frames; ++f) {
-                std::copy(emb.begin(), emb.end(), p_spk.begin() + static_cast<size_t>(f) * emb_dim);
-            }
-            const int64_t spk_s[3] = {1, num_frames, static_cast<int64_t>(emb_dim)};
-            int64_t p_steps = 10;
+            used_pitch_pred = true;
+            pitch_pred_ms = 0.0;
+        } else {
+            try {
+                const auto t_p0 = std::chrono::steady_clock::now();
+                Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                const int64_t tok_s[2] = {1, num_tokens};
+                const int64_t frm_s[2] = {1, num_frames};
+                const int64_t note_s[2] = {1, static_cast<int64_t>(note_midi_vec.size())};
 
-            std::vector<Ort::Value> p_in;
-            p_in.push_back(std::move(ling_out[0]));
-            p_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
-            p_in.push_back(Ort::Value::CreateTensor<float>(mem, note_midi_vec.data(), note_midi_vec.size(), note_s, 2));
-            p_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, note_dur_vec.data(), note_dur_vec.size(), note_s, 2));
-            p_in.push_back(Ort::Value::CreateTensor<float>(mem, base_midi_frames.data(), base_midi_frames.size(), frm_s, 2));
-            p_in.push_back(Ort::Value::CreateTensor<float>(mem, expr_frames.data(), expr_frames.size(), frm_s, 2));
-            p_in.push_back(Ort::Value::CreateTensor<bool>(
-                mem, reinterpret_cast<bool*>(retake_pitch.data()), retake_pitch.size(), frm_s, 2));
-            p_in.push_back(Ort::Value::CreateTensor<float>(mem, p_spk.data(), p_spk.size(), spk_s, 3));
-            p_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, &p_steps, 1, nullptr, 0));
+                std::vector<Ort::Value> ling_in;
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, tokens.data(), tokens.size(), tok_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, langs.data(), langs.size(), tok_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
+                const char* ling_in_names[] = {"tokens", "languages", "ph_dur"};
+                const char* ling_out_names[] = {"encoder_out", "x_masks"};
+                auto ling_out = ort_->pitch_ling_sess->Run(
+                    Ort::RunOptions{nullptr}, ling_in_names, ling_in.data(), 3, ling_out_names, 2);
 
-            const char* p_in_names[] = {
-                "encoder_out", "ph_dur", "note_midi", "note_dur",
-                "pitch", "expr", "retake", "spk_embed", "steps"
-            };
-            const char* p_out_names[] = {"pitch_pred"};
-            auto p_out = ort_->pitch_sess->Run(
-                Ort::RunOptions{nullptr}, p_in_names, p_in.data(), 9, p_out_names, 1);
-
-            const float* p_pred = p_out[0].GetTensorData<float>();
-            const size_t p_n = p_out[0].GetTensorTypeAndShapeInfo().GetElementCount();
-            bool valid = (p_n == static_cast<size_t>(num_frames));
-            for (size_t i = 0; valid && i < p_n; ++i) {
-                if (!std::isfinite(p_pred[i])) valid = false;
-            }
-            if (valid) {
+                std::vector<float> expr_frames(static_cast<size_t>(num_frames), 0.0f);
+                std::vector<uint8_t> retake_pitch(static_cast<size_t>(num_frames), 0);
                 for (int f = 0; f < num_frames; ++f) {
-                    const size_t idx = static_cast<size_t>(f);
-                    if (!allow_pitch_pred[idx]) continue;
-                    const float delta = std::clamp(p_pred[idx] - base_midi_frames[idx], -6.0f, 6.0f);
-                    const float midi_f = std::clamp(base_midi_frames[idx] + delta + vib_growl_offsets[idx], 24.0f, 108.0f);
-                    active_midi_frames[idx] = midi_f;
-                    const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);
-                    f0_frames[idx] = hz;
-                    f0_voc[idx] = unvoiced_frames[idx] ? 0.0f : hz;
+                    if (allow_pitch_pred[static_cast<size_t>(f)]) {
+                        expr_frames[static_cast<size_t>(f)] = 0.85f;
+                        retake_pitch[static_cast<size_t>(f)] = 1;
+                    }
                 }
-                used_pitch_pred = true;
+                const auto& emb = ort_->pitch_spk_embed.empty() ? spk_embed_ : ort_->pitch_spk_embed;
+                const size_t emb_dim = emb.size();
+                std::vector<float> p_spk(static_cast<size_t>(num_frames) * emb_dim);
+                for (int f = 0; f < num_frames; ++f) {
+                    std::copy(emb.begin(), emb.end(), p_spk.begin() + static_cast<size_t>(f) * emb_dim);
+                }
+                const int64_t spk_s[3] = {1, num_frames, static_cast<int64_t>(emb_dim)};
+                int64_t p_steps = 6;
+
+                std::vector<Ort::Value> p_in;
+                p_in.push_back(std::move(ling_out[0]));
+                p_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
+                p_in.push_back(Ort::Value::CreateTensor<float>(mem, note_midi_vec.data(), note_midi_vec.size(), note_s, 2));
+                p_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, note_dur_vec.data(), note_dur_vec.size(), note_s, 2));
+                p_in.push_back(Ort::Value::CreateTensor<float>(mem, base_midi_frames.data(), base_midi_frames.size(), frm_s, 2));
+                p_in.push_back(Ort::Value::CreateTensor<float>(mem, expr_frames.data(), expr_frames.size(), frm_s, 2));
+                p_in.push_back(Ort::Value::CreateTensor<bool>(
+                    mem, reinterpret_cast<bool*>(retake_pitch.data()), retake_pitch.size(), frm_s, 2));
+                p_in.push_back(Ort::Value::CreateTensor<float>(mem, p_spk.data(), p_spk.size(), spk_s, 3));
+                p_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, &p_steps, 1, nullptr, 0));
+
+                const char* p_in_names[] = {
+                    "encoder_out", "ph_dur", "note_midi", "note_dur",
+                    "pitch", "expr", "retake", "spk_embed", "steps"
+                };
+                const char* p_out_names[] = {"pitch_pred"};
+                auto p_out = ort_->pitch_sess->Run(
+                    Ort::RunOptions{nullptr}, p_in_names, p_in.data(), 9, p_out_names, 1);
+
+                const float* p_pred = p_out[0].GetTensorData<float>();
+                const size_t p_n = p_out[0].GetTensorTypeAndShapeInfo().GetElementCount();
+                bool valid = (p_n == static_cast<size_t>(num_frames));
+                for (size_t i = 0; valid && i < p_n; ++i) {
+                    if (!std::isfinite(p_pred[i])) valid = false;
+                }
+                if (valid) {
+                    cached_pred.pitch_delta.assign(static_cast<size_t>(num_frames), 0.0f);
+                    for (int f = 0; f < num_frames; ++f) {
+                        const size_t idx = static_cast<size_t>(f);
+                        if (!allow_pitch_pred[idx]) continue;
+                        const float delta = std::clamp(p_pred[idx] - base_midi_frames[idx], -6.0f, 6.0f);
+                        cached_pred.pitch_delta[idx] = delta;
+                        const float midi_f = std::clamp(base_midi_frames[idx] + delta + vib_growl_offsets[idx], 24.0f, 108.0f);
+                        active_midi_frames[idx] = midi_f;
+                        const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);
+                        f0_frames[idx] = hz;
+                        f0_voc[idx] = unvoiced_frames[idx] ? 0.0f : hz;
+                    }
+                    cached_pred.has_pitch = true;
+                    cache_entry_dirty = true;
+                    used_pitch_pred = true;
+                }
+                pitch_pred_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_p0).count();
+            } catch (const std::exception& ex) {
+                KUSEU_LOG(Warn, "ds", "pitch_predictor_fallback", ex.what());
             }
-            pitch_pred_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t_p0).count();
-        } catch (const std::exception& ex) {
-            KUSEU_LOG(Warn, "ds", "pitch_predictor_fallback", ex.what());
         }
     }
 
     // P1-1 Stage 3: Neural Variance Predictor (linguistic-variance.onnx + variance.onnx)
     // Predicts frame-level breathiness (dB, [-96..-20]) and tension ([-10..10]) blended with user offsets.
-    if (params.use_neural_predictors && ort_ && ort_->variance_ling_sess && ort_->variance_sess && num_frames > 0) {
-        try {
-            const auto t_v0 = std::chrono::steady_clock::now();
-            Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-            const int64_t tok_s[2] = {1, num_tokens};
-            const int64_t frm_s[2] = {1, num_frames};
-            const int64_t ret_s[3] = {1, num_frames, 2};
-
-            std::vector<Ort::Value> ling_in;
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, tokens.data(), tokens.size(), tok_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, langs.data(), langs.size(), tok_s, 2));
-            ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
-            const char* ling_in_names[] = {"tokens", "languages", "ph_dur"};
-            const char* ling_out_names[] = {"encoder_out", "x_masks"};
-            auto ling_out = ort_->variance_ling_sess->Run(
-                Ort::RunOptions{nullptr}, ling_in_names, ling_in.data(), 3, ling_out_names, 2);
-
-            std::vector<float> base_breath(static_cast<size_t>(num_frames), -58.0f);
-            std::vector<float> base_tension(static_cast<size_t>(num_frames), 0.0f);
-            std::vector<uint8_t> retake_var(static_cast<size_t>(num_frames) * 2, 1);
-
-            const auto& emb = ort_->variance_spk_embed.empty() ? spk_embed_ : ort_->variance_spk_embed;
-            const size_t emb_dim = emb.size();
-            std::vector<float> v_spk(static_cast<size_t>(num_frames) * emb_dim);
+    if (var_predictor_loaded && num_frames > 0) {
+        if (pred_cache_hit && cached_pred.has_var &&
+            cached_pred.breath_pred.size() == static_cast<size_t>(num_frames) &&
+            cached_pred.tension_pred.size() == static_cast<size_t>(num_frames)) {
             for (int f = 0; f < num_frames; ++f) {
-                std::copy(emb.begin(), emb.end(), v_spk.begin() + static_cast<size_t>(f) * emb_dim);
+                const size_t idx = static_cast<size_t>(f);
+                breath_frames[idx] = std::clamp(
+                    cached_pred.breath_pred[idx] + user_breath_offsets[idx] * 18.0f, -96.0f, -20.0f);
+                tension_frames[idx] = std::clamp(
+                    cached_pred.tension_pred[idx] + user_tension_offsets[idx] * 5.0f, -10.0f, 10.0f);
             }
-            const int64_t spk_s[3] = {1, num_frames, static_cast<int64_t>(emb_dim)};
-            int64_t v_steps = 10;
+            used_var_pred = true;
+            var_pred_ms = 0.0;
+        } else {
+            try {
+                const auto t_v0 = std::chrono::steady_clock::now();
+                Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                const int64_t tok_s[2] = {1, num_tokens};
+                const int64_t frm_s[2] = {1, num_frames};
+                const int64_t ret_s[3] = {1, num_frames, 2};
 
-            std::vector<Ort::Value> v_in;
-            v_in.push_back(std::move(ling_out[0]));
-            v_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
-            v_in.push_back(Ort::Value::CreateTensor<float>(mem, active_midi_frames.data(), active_midi_frames.size(), frm_s, 2));
-            v_in.push_back(Ort::Value::CreateTensor<float>(mem, base_breath.data(), base_breath.size(), frm_s, 2));
-            v_in.push_back(Ort::Value::CreateTensor<float>(mem, base_tension.data(), base_tension.size(), frm_s, 2));
-            v_in.push_back(Ort::Value::CreateTensor<bool>(
-                mem, reinterpret_cast<bool*>(retake_var.data()), retake_var.size(), ret_s, 3));
-            v_in.push_back(Ort::Value::CreateTensor<float>(mem, v_spk.data(), v_spk.size(), spk_s, 3));
-            v_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, &v_steps, 1, nullptr, 0));
+                std::vector<Ort::Value> ling_in;
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, tokens.data(), tokens.size(), tok_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, langs.data(), langs.size(), tok_s, 2));
+                ling_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
+                const char* ling_in_names[] = {"tokens", "languages", "ph_dur"};
+                const char* ling_out_names[] = {"encoder_out", "x_masks"};
+                auto ling_out = ort_->variance_ling_sess->Run(
+                    Ort::RunOptions{nullptr}, ling_in_names, ling_in.data(), 3, ling_out_names, 2);
 
-            const char* v_in_names[] = {
-                "encoder_out", "ph_dur", "pitch", "breathiness",
-                "tension", "retake", "spk_embed", "steps"
-            };
-            const char* v_out_names[] = {"breathiness_pred", "tension_pred"};
-            auto v_out = ort_->variance_sess->Run(
-                Ort::RunOptions{nullptr}, v_in_names, v_in.data(), 8, v_out_names, 2);
+                std::vector<float> base_breath(static_cast<size_t>(num_frames), -58.0f);
+                std::vector<float> base_tension(static_cast<size_t>(num_frames), 0.0f);
+                std::vector<uint8_t> retake_var(static_cast<size_t>(num_frames) * 2, 1);
 
-            const float* b_pred = v_out[0].GetTensorData<float>();
-            const float* t_pred = v_out[1].GetTensorData<float>();
-            const size_t bn = v_out[0].GetTensorTypeAndShapeInfo().GetElementCount();
-            const size_t tn = v_out[1].GetTensorTypeAndShapeInfo().GetElementCount();
-            bool valid = (bn == static_cast<size_t>(num_frames) && tn == static_cast<size_t>(num_frames));
-            for (size_t i = 0; valid && i < bn; ++i) {
-                if (!std::isfinite(b_pred[i]) || !std::isfinite(t_pred[i])) valid = false;
-            }
-            if (valid) {
+                const auto& emb = ort_->variance_spk_embed.empty() ? spk_embed_ : ort_->variance_spk_embed;
+                const size_t emb_dim = emb.size();
+                std::vector<float> v_spk(static_cast<size_t>(num_frames) * emb_dim);
                 for (int f = 0; f < num_frames; ++f) {
-                    const size_t idx = static_cast<size_t>(f);
-                    breath_frames[idx] = std::clamp(b_pred[idx] + user_breath_offsets[idx] * 18.0f, -96.0f, -20.0f);
-                    tension_frames[idx] = std::clamp(t_pred[idx] + user_tension_offsets[idx] * 5.0f, -10.0f, 10.0f);
+                    std::copy(emb.begin(), emb.end(), v_spk.begin() + static_cast<size_t>(f) * emb_dim);
                 }
-                used_var_pred = true;
+                const int64_t spk_s[3] = {1, num_frames, static_cast<int64_t>(emb_dim)};
+                int64_t v_steps = 6;
+
+                std::vector<Ort::Value> v_in;
+                v_in.push_back(std::move(ling_out[0]));
+                v_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, durs.data(), durs.size(), tok_s, 2));
+                v_in.push_back(Ort::Value::CreateTensor<float>(mem, active_midi_frames.data(), active_midi_frames.size(), frm_s, 2));
+                v_in.push_back(Ort::Value::CreateTensor<float>(mem, base_breath.data(), base_breath.size(), frm_s, 2));
+                v_in.push_back(Ort::Value::CreateTensor<float>(mem, base_tension.data(), base_tension.size(), frm_s, 2));
+                v_in.push_back(Ort::Value::CreateTensor<bool>(
+                    mem, reinterpret_cast<bool*>(retake_var.data()), retake_var.size(), ret_s, 3));
+                v_in.push_back(Ort::Value::CreateTensor<float>(mem, v_spk.data(), v_spk.size(), spk_s, 3));
+                v_in.push_back(Ort::Value::CreateTensor<int64_t>(mem, &v_steps, 1, nullptr, 0));
+
+                const char* v_in_names[] = {
+                    "encoder_out", "ph_dur", "pitch", "breathiness",
+                    "tension", "retake", "spk_embed", "steps"
+                };
+                const char* v_out_names[] = {"breathiness_pred", "tension_pred"};
+                auto v_out = ort_->variance_sess->Run(
+                    Ort::RunOptions{nullptr}, v_in_names, v_in.data(), 8, v_out_names, 2);
+
+                const float* b_pred = v_out[0].GetTensorData<float>();
+                const float* t_pred = v_out[1].GetTensorData<float>();
+                const size_t bn = v_out[0].GetTensorTypeAndShapeInfo().GetElementCount();
+                const size_t tn = v_out[1].GetTensorTypeAndShapeInfo().GetElementCount();
+                bool valid = (bn == static_cast<size_t>(num_frames) && tn == static_cast<size_t>(num_frames));
+                for (size_t i = 0; valid && i < bn; ++i) {
+                    if (!std::isfinite(b_pred[i]) || !std::isfinite(t_pred[i])) valid = false;
+                }
+                if (valid) {
+                    cached_pred.breath_pred.assign(b_pred, b_pred + bn);
+                    cached_pred.tension_pred.assign(t_pred, t_pred + tn);
+                    cached_pred.has_var = true;
+                    cache_entry_dirty = true;
+                    for (int f = 0; f < num_frames; ++f) {
+                        const size_t idx = static_cast<size_t>(f);
+                        breath_frames[idx] = std::clamp(b_pred[idx] + user_breath_offsets[idx] * 18.0f, -96.0f, -20.0f);
+                        tension_frames[idx] = std::clamp(t_pred[idx] + user_tension_offsets[idx] * 5.0f, -10.0f, 10.0f);
+                    }
+                    used_var_pred = true;
+                }
+                var_pred_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_v0).count();
+            } catch (const std::exception& ex) {
+                KUSEU_LOG(Warn, "ds", "variance_predictor_fallback", ex.what());
             }
-            var_pred_ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - t_v0).count();
-        } catch (const std::exception& ex) {
-            KUSEU_LOG(Warn, "ds", "variance_predictor_fallback", ex.what());
+        }
+    }
+
+    if (any_predictor_enabled && cache_entry_dirty &&
+        (cached_pred.has_dur || cached_pred.has_pitch || cached_pred.has_var)) {
+        std::lock_guard<std::mutex> lock(pred_cache_mutex_);
+        if (auto it = pred_cache_index_.find(pred_cache_key); it != pred_cache_index_.end()) {
+            it->second->second = std::move(cached_pred);
+            pred_cache_lru_.splice(pred_cache_lru_.begin(), pred_cache_lru_, it->second);
+        } else {
+            pred_cache_lru_.emplace_front(pred_cache_key, std::move(cached_pred));
+            pred_cache_index_[pred_cache_key] = pred_cache_lru_.begin();
+            while (pred_cache_lru_.size() > kMaxPredCacheEntries) {
+                const uint64_t evict_key = pred_cache_lru_.back().first;
+                pred_cache_index_.erase(evict_key);
+                pred_cache_lru_.pop_back();
+            }
         }
     }
 #endif
@@ -976,6 +1149,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     synth_span.add_bool("used_dur_pred", used_dur_pred);
     synth_span.add_bool("used_pitch_pred", used_pitch_pred);
     synth_span.add_bool("used_var_pred", used_var_pred);
+    synth_span.add_bool("pred_cache_hit", pred_cache_hit);
     synth_span.add_bool("compliant", aq.compliant);
 
     if (out_stats) {
@@ -995,6 +1169,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
         out_stats->has_pitch_predictor = used_pitch_pred || (ort_ && ort_->pitch_ling_sess && ort_->pitch_sess);
         out_stats->has_variance_predictor = used_var_pred || (ort_ && ort_->variance_ling_sess && ort_->variance_sess);
 #endif
+        out_stats->pred_cache_hit = pred_cache_hit;
         out_stats->audio_quality = aq;
     }
     return phrase;

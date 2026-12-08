@@ -22,6 +22,7 @@ KuSeuProcessor::KuSeuProcessor() : session_(agent::global_session()) {
 
 KuSeuProcessor::~KuSeuProcessor() {
     stop_worker_.store(true, std::memory_order_release);
+    if (session_) session_->cancel_renders();
     if (agent_server_) agent_server_->stop();
     if (ane_worker_.joinable()) ane_worker_.join();
 }
@@ -105,6 +106,7 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
 
 tresult PLUGIN_API KuSeuProcessor::terminate() {
     stop_worker_.store(true, std::memory_order_release);
+    if (session_) session_->cancel_renders();
     if (agent_server_) agent_server_->stop();
     if (ane_worker_.joinable()) ane_worker_.join();
     return AudioEffect::terminate();
@@ -183,6 +185,9 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
                     }
                     if (synth_changed) {
                         param_gen_.fetch_add(1, std::memory_order_release);
+                        if (session_) {
+                            session_->cancel_renders();
+                        }
                     }
                 }
             }

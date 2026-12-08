@@ -10,9 +10,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace kuseu::agent {
@@ -134,8 +136,6 @@ bool VocalSession::init(const std::filesystem::path& voicebank_dir,
 std::string VocalSession::handle_http_request(const std::string& method,
                                               const std::string& path,
                                               const std::string& body) {
-    std::lock_guard<std::mutex> lk(mu_);
-
     // Strip query string
     std::string route = path;
     std::string query;
@@ -143,6 +143,13 @@ std::string VocalSession::handle_http_request(const std::string& method,
         route = path.substr(0, q);
         query = path.substr(q + 1);
     }
+
+    // Signal any in-flight multi-phrase render to preempt between chunks before acquiring mu_
+    if (method == "POST" && route == "/v1/render") {
+        render_gen_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
 
     if (method == "GET" && route == "/v1/status") {
         std::ostringstream ss;
@@ -645,6 +652,8 @@ std::string VocalSession::handle_http_request(const std::string& method,
         synth_params_.bpm = project_.bpm;
         synth_params_.diffusion_steps = std::clamp(steps, 1, 50);
 
+        const uint64_t my_gen = render_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+
         // Split [start_note..end_note) into natural musical phrases (gap >= 480 ticks or max 16 notes/phrase)
         // so full-song renders fit cleanly in ANE windows and publish progressively to the lock-free timeline!
         std::vector<std::pair<size_t, size_t>> chunks;
@@ -663,11 +672,51 @@ std::string VocalSession::handle_http_request(const std::string& method,
             }
         }
 
+        // Playhead-first ordering: render the phrase containing (or nearest to) the current DAW playhead FIRST
+        // for instant audible update (~250 ms), followed by the remaining phrases in natural order.
+        if (chunks.size() > 1) {
+            const int64_t playhead_ticks = static_cast<int64_t>(std::llround(std::max(0.0, daw_beat()) * 480.0));
+            size_t best_idx = 0;
+            int64_t best_dist = std::numeric_limits<int64_t>::max();
+            for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                const auto [cs, ce] = chunks[ci];
+                const int64_t chunk_start = project_.notes[cs].position_ticks;
+                const int64_t chunk_end = project_.notes[ce - 1].position_ticks + project_.notes[ce - 1].duration_ticks;
+                int64_t dist = 0;
+                if (playhead_ticks < chunk_start) {
+                    dist = chunk_start - playhead_ticks;
+                } else if (playhead_ticks > chunk_end) {
+                    dist = playhead_ticks - chunk_end;
+                }
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best_idx = ci;
+                    if (dist == 0) break;
+                }
+            }
+            if (best_idx > 0) {
+                std::rotate(chunks.begin(),
+                            chunks.begin() + static_cast<ptrdiff_t>(best_idx),
+                            chunks.begin() + static_cast<ptrdiff_t>(best_idx + 1));
+            }
+        }
+
         diffsinger::FullSynthStats stats{};
         std::vector<std::shared_ptr<const dsp::RenderedPhrase>> rendered;
         rendered.reserve(chunks.size());
+        bool preempted = false;
 
-        for (const auto& [cs, ce] : chunks) {
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            if (render_gen_.load(std::memory_order_acquire) != my_gen) {
+                preempted = true;
+                KUSEU_LOG_KV(Info, "agent", "render_preempted",
+                             "preempted multi-phrase render for newer request", 0,
+                             "\"rendered_phrases\":" + std::to_string(rendered.size()) +
+                                 ",\"total_phrases\":" + std::to_string(chunks.size()) +
+                                 ",\"gen\":" + std::to_string(my_gen));
+                break;
+            }
+            const auto& [cs, ce] = chunks[ci];
             std::vector<diffsinger::UstxNote> slice(
                 project_.notes.begin() + static_cast<ptrdiff_t>(cs),
                 project_.notes.begin() + static_cast<ptrdiff_t>(ce));
@@ -692,6 +741,10 @@ std::string VocalSession::handle_http_request(const std::string& method,
             stats.audio_quality = st.audio_quality;
         }
         if (rendered.empty()) {
+            if (preempted) {
+                return "{\"ok\":true,\"preempted\":true,\"phrases\":0,\"rendered_phrases\":" +
+                       std::to_string(timeline_.phrase_count()) + "}";
+            }
             return "{\"ok\":false,\"error\":\"synthesis failed\"}";
         }
         last_stats_ = stats;
@@ -728,6 +781,7 @@ std::string VocalSession::handle_http_request(const std::string& method,
         }
         std::ostringstream ss;
         ss << "{\"ok\":true,\"phrases\":" << rendered.size()
+           << ",\"preempted\":" << (preempted ? "true" : "false")
            << ",\"rendered_phrases\":" << timeline_.phrase_count()
            << ",\"audio_sec\":" << audio_sec
            << ",\"samples\":" << stats.num_samples
