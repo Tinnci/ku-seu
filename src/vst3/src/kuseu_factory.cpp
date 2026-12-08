@@ -3,7 +3,10 @@
 
 #include "public.sdk/source/main/pluginfactory.h"
 
-#define stringPluginName "ku-seu"
+#ifndef KUSEU_DISPLAY_NAME
+#define KUSEU_DISPLAY_NAME "ku-seu"
+#endif
+#define stringPluginName KUSEU_DISPLAY_NAME
 
 BEGIN_FACTORY_DEF("ku-seu", "https://github.com/Tinnci/ku-seu", "mailto:dev@ku-seu.local")
 

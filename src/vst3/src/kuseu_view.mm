@@ -143,6 +143,8 @@ struct StudioSnapshot {
     int _activePresetIdx; // -1 none, 0:belting, 1:legato, 2:breathy, 3:whisper
     int _popoverNoteIdx;
     int _popoverPhonemeIdx;
+    bool _dirty;
+    std::string _currentUstxPath;
     std::vector<StudioSnapshot> _undoStack;
     std::vector<StudioSnapshot> _redoStack;
 }
@@ -186,7 +188,8 @@ struct StudioSnapshot {
         _activePresetIdx = -1;
         _popoverNoteIdx = -1;
         _popoverPhonemeIdx = -1;
-        _statusBanner = "Auto-Render ON (300ms) · Right-click note for Phoneme Picker · Cmd+Z Undo";
+        _dirty = false;
+        _statusBanner = "Auto-Render ON (300ms) · Right-click note for Phoneme Picker · Cmd+S Save · Cmd+Z Undo";
 
         _macros[0] = 0.58f; // Tension (Broadway belt warmth)
         _macros[1] = 0.28f; // Breathiness
@@ -472,6 +475,60 @@ struct StudioSnapshot {
     [self.window makeFirstResponder:_lyricField];
 }
 
+- (void)markDirty {
+    _dirty = true;
+    // Notify DAW host (Ableton Live, Logic, Reaper) via VST3 IComponentHandler2::setDirty(true)
+    if (_controller) {
+        if (auto* handler = _controller->getComponentHandler()) {
+            Steinberg::FUnknownPtr<Steinberg::Vst::IComponentHandler2> h2(handler);
+            if (h2) h2->setDirty(true);
+        }
+    }
+}
+
+- (NSString*)autoFilenameWithExt:(NSString*)ext {
+    std::string clean;
+    for (unsigned char c : _projectName) {
+        if (std::isalnum(c)) clean.push_back(static_cast<char>(c));
+        else if ((c == ' ' || c == '-' || c == '_') && !clean.empty() && clean.back() != '_') clean.push_back('_');
+        if (clean.size() >= 28) break;
+    }
+    while (!clean.empty() && clean.back() == '_') clean.pop_back();
+    if (clean.empty()) clean = "ku_seu_vocal";
+    const char* suffix = (KUSEU_IS_DEV) ? "_dev" : "";
+    return [NSString stringWithFormat:@"%s_Chiaki_%.0fbpm%s.%@",
+            clean.c_str(), _bpm, suffix, ext];
+}
+
+- (void)saveUstxWithDialog:(BOOL)forceDialog {
+    if (!forceDialog && !_currentUstxPath.empty() && _session) {
+        _session->handle_http_request("POST", "/v1/ustx/save",
+            "{\"path\":\"" + _currentUstxPath + "\"}");
+        _dirty = false;
+        _statusBanner = "Saved -> " + std::filesystem::path(_currentUstxPath).filename().string();
+        [self renderFrame];
+        return;
+    }
+    NSSavePanel* panel = [NSSavePanel savePanel];
+    panel.title = forceDialog ? @"Save ku-seu Vocal Project As" : @"Save ku-seu Vocal Project";
+    panel.nameFieldStringValue = [self autoFilenameWithExt:@"ustx"];
+    panel.canCreateDirectories = YES;
+    __weak KuSeuVocalStudioView* weakSelf = self;
+    [panel beginWithCompletionHandler:^(NSModalResponse result) {
+        KuSeuVocalStudioView* s = weakSelf;
+        if (!s || result != NSModalResponseOK || !panel.URL) return;
+        std::string outPath = [panel.URL.path UTF8String];
+        if (s->_session) {
+            s->_session->handle_http_request("POST", "/v1/ustx/save",
+                "{\"path\":\"" + outPath + "\"}");
+        }
+        s->_currentUstxPath = outPath;
+        s->_dirty = false;
+        s->_statusBanner = "Saved -> " + std::filesystem::path(outPath).filename().string();
+        [s renderFrame];
+    }];
+}
+
 - (void)pushUndoSnapshot {
     StudioSnapshot snap;
     snap.notes = _notes;
@@ -479,6 +536,7 @@ struct StudioSnapshot {
     _undoStack.push_back(std::move(snap));
     if (_undoStack.size() > 64) _undoStack.erase(_undoStack.begin());
     _redoStack.clear();
+    [self markDirty];
 }
 
 - (void)performUndo {
@@ -662,6 +720,10 @@ struct StudioSnapshot {
     const bool cmd = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
     const bool shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
     NSString* chars = [event.charactersIgnoringModifiers lowercaseString];
+    if (cmd && [chars isEqualToString:@"s"]) {
+        [self saveUstxWithDialog:shift];
+        return;
+    }
     if (cmd && [chars isEqualToString:@"z"]) {
         if (shift) [self performRedo];
         else [self performUndo];
@@ -1327,12 +1389,20 @@ struct StudioSnapshot {
 
     // Header labels
     add_txt(@"CH", CGRectMake(17, 15, 22, 16), 11, [NSColor colorWithRed:0.55 green:0.86 blue:1.0 alpha:1.0], YES);
-    add_txt(@"ku-seu", CGRectMake(48, 8, 86, 20), 15, [NSColor whiteColor], YES);
+    add_txt(@"ku-seu", CGRectMake(48, 8, 62, 20), 15, [NSColor whiteColor], YES);
+#if defined(KUSEU_IS_DEV) && KUSEU_IS_DEV
+    add_txt([NSString stringWithFormat:@"DEV · v%s", KUSEU_VERSION_STRING],
+            CGRectMake(112, 11, 110, 15), 9.5, [NSColor colorWithRed:1.0 green:0.78 blue:0.28 alpha:1.0], YES);
+#else
+    add_txt([NSString stringWithFormat:@"v%s", KUSEU_VERSION_STRING],
+            CGRectMake(112, 11, 80, 15), 9.5, [NSColor colorWithWhite:0.52 alpha:1.0], NO);
+#endif
+    NSString* dirtyDot = _dirty ? @" ●" : @"";
     NSString* dawSuffix = _dawConnected
         ? (_dawPlaying ? @"  ·  DAW SYNC ▶" : @"  ·  DAW SYNC")
         : @"";
-    add_txt([NSString stringWithFormat:@"Chiaki v1.7 (EN/JA/ZH)  ·  %@  ·  %.1f BPM%@",
-             [NSString stringWithUTF8String:_projectName.c_str()], _bpm, dawSuffix],
+    add_txt([NSString stringWithFormat:@"Chiaki v1.7 (EN/JA/ZH)  ·  %@%@  ·  %.1f BPM%@",
+             [NSString stringWithUTF8String:_projectName.c_str()], dirtyDot, _bpm, dawSuffix],
             CGRectMake(48, 26, std::max(260.0f, W - 395.0f), 15), 10,
             _dawPlaying ? [NSColor colorWithRed:0.45 green:0.95 blue:0.78 alpha:1.0]
                         : [NSColor colorWithWhite:0.68 alpha:1.0], NO);

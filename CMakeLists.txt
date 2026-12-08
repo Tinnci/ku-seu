@@ -22,6 +22,30 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(KUSEU_BUILD_VST3 "Build native VST3 plugin (requires Steinberg vst3sdk)" ON)
 option(KUSEU_BUILD_TOOLS "Build CLI tools, tests, and ANE hardware probes" ON)
+set(KUSEU_CHANNEL "stable" CACHE STRING "Release channel: stable or dev (dev uses isolated FUID, bundle name & port 59991)")
+set_property(CACHE KUSEU_CHANNEL PROPERTY STRINGS stable dev)
+
+if(KUSEU_CHANNEL STREQUAL "dev")
+  set(KUSEU_IS_DEV 1)
+  set(KUSEU_BUNDLE_NAME "ku-seu-dev")
+  set(KUSEU_DISPLAY_NAME "ku-seu (Dev)")
+  set(KUSEU_BUNDLE_ID "com.kuseu.vst3.dev")
+  set(KUSEU_AGENT_PORT 59991)
+else()
+  set(KUSEU_IS_DEV 0)
+  set(KUSEU_BUNDLE_NAME "ku-seu")
+  set(KUSEU_DISPLAY_NAME "ku-seu")
+  set(KUSEU_BUNDLE_ID "com.kuseu.vst3")
+  set(KUSEU_AGENT_PORT 59990)
+endif()
+
+add_compile_definitions(
+  KUSEU_IS_DEV=${KUSEU_IS_DEV}
+  KUSEU_CHANNEL_STRING="${KUSEU_CHANNEL}"
+  KUSEU_DISPLAY_NAME="${KUSEU_DISPLAY_NAME}"
+  KUSEU_DEFAULT_AGENT_PORT=${KUSEU_AGENT_PORT}
+)
+message(STATUS "ku-seu channel: ${KUSEU_CHANNEL} (bundle=${KUSEU_BUNDLE_NAME}.vst3, id=${KUSEU_BUNDLE_ID}, port=${KUSEU_AGENT_PORT})")
 
 # Detect Homebrew ONNX Runtime C++ SDK for full in-process OpenUtau-parity DiffSinger
 find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
@@ -174,15 +198,16 @@ if(KUSEU_BUILD_VST3)
       "-framework QuartzCore"
     )
     set_target_properties(ku-seu PROPERTIES
+      OUTPUT_NAME "${KUSEU_BUNDLE_NAME}"
       OSX_ARCHITECTURES "arm64"
-      MACOSX_BUNDLE_BUNDLE_NAME "ku-seu"
-      MACOSX_BUNDLE_GUI_IDENTIFIER "com.kuseu.vst3"
+      MACOSX_BUNDLE_BUNDLE_NAME "${KUSEU_BUNDLE_NAME}"
+      MACOSX_BUNDLE_GUI_IDENTIFIER "${KUSEU_BUNDLE_ID}"
       MACOSX_BUNDLE_BUNDLE_VERSION "${KUSEU_VERSION_NUMERIC}"
       MACOSX_BUNDLE_SHORT_VERSION_STRING "${KUSEU_VERSION_FULL}"
-      MACOSX_BUNDLE_INFO_STRING "ku-seu ANE Neural Vocal Synthesizer"
+      MACOSX_BUNDLE_INFO_STRING "${KUSEU_DISPLAY_NAME} ANE Neural Vocal Synthesizer"
     )
     smtg_target_set_bundle(ku-seu
-      BUNDLE_IDENTIFIER "com.kuseu.vst3"
+      BUNDLE_IDENTIFIER "${KUSEU_BUNDLE_ID}"
       COMPANY_NAME "ku-seu"
     )
 

@@ -31,8 +31,8 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
     addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
     addEventInput(STR16("MIDI In"), 16);
 
-    // Start embedded Agentic HTTP/JSON Server on 127.0.0.1:59990 for kuseu-cli & AI agents
-    agent_server_ = std::make_unique<agent::AgentHttpServer>(session_, 59990);
+    // Start embedded Agentic HTTP/JSON Server (59990 for stable, 59991 for dev channel)
+    agent_server_ = std::make_unique<agent::AgentHttpServer>(session_, KUSEU_DEFAULT_AGENT_PORT);
     agent_server_->start();
 
     // Non-blocking background initialization of Chiaki voicebank + ANE vocoder + initial phrase render
@@ -190,7 +190,7 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
 tresult PLUGIN_API KuSeuProcessor::getState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
-    streamer.writeInt32(1); // state version 1
+    streamer.writeInt32(2); // state version 2 (adds project name, singer, lang, build version)
     streamer.writeFloat(gain_);
     streamer.writeFloat(expression_);
     streamer.writeFloat(breathiness_);
@@ -201,6 +201,10 @@ tresult PLUGIN_API KuSeuProcessor::getState(IBStream* state) {
     if (session_) {
         std::lock_guard<std::mutex> lk(session_->mutex());
         const auto& proj = session_->project_locked();
+        streamer.writeStr8(proj.name.c_str());
+        streamer.writeStr8(proj.singer.c_str());
+        streamer.writeStr8(proj.default_lang.c_str());
+        streamer.writeStr8(KUSEU_VERSION_STRING);
         streamer.writeDouble(proj.bpm);
         streamer.writeInt32(static_cast<int32>(proj.notes.size()));
         for (const auto& n : proj.notes) {
@@ -226,7 +230,7 @@ tresult PLUGIN_API KuSeuProcessor::setState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer streamer(state, kLittleEndian);
     int32 ver = 0;
-    if (!streamer.readInt32(ver) || ver != 1) return kResultFalse;
+    if (!streamer.readInt32(ver) || (ver != 1 && ver != 2)) return kResultFalse;
     streamer.readFloat(gain_);
     streamer.readFloat(expression_);
     streamer.readFloat(breathiness_);
@@ -235,11 +239,21 @@ tresult PLUGIN_API KuSeuProcessor::setState(IBStream* state) {
     streamer.readInt32(diffusion_steps_);
 
     if (session_) {
+        std::string saved_name, saved_singer, saved_lang;
+        if (ver >= 2) {
+            if (char* s = streamer.readStr8()) { saved_name = s; delete[] s; }
+            if (char* s = streamer.readStr8()) { saved_singer = s; delete[] s; }
+            if (char* s = streamer.readStr8()) { saved_lang = s; delete[] s; }
+            if (char* s = streamer.readStr8()) { delete[] s; } // saved build version
+        }
         double bpm = 135.0;
         int32 n_notes = 0;
         if (streamer.readDouble(bpm) && streamer.readInt32(n_notes) && n_notes >= 0 && n_notes < 10000) {
             std::lock_guard<std::mutex> lk(session_->mutex());
             auto& proj = session_->project_locked();
+            if (!saved_name.empty()) proj.name = std::move(saved_name);
+            if (!saved_singer.empty()) proj.singer = std::move(saved_singer);
+            if (!saved_lang.empty()) proj.default_lang = std::move(saved_lang);
             proj.bpm = bpm;
             proj.notes.clear();
             proj.notes.reserve(static_cast<size_t>(n_notes));
