@@ -15,6 +15,8 @@ namespace kuseu::diffsinger {
 
 struct GlobalSynthParams {
     double bpm = 135.0;
+    dsp::TempoMap tempo_map{135.0};
+    bool has_tempo_map = false;
     int diffusion_steps = 20;
     float depth = 1.0f;
     float tension_offset = 0.0f;

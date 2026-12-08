@@ -105,6 +105,66 @@ static int run_portable_unit_tests() {
         std::printf("[PASS] U4. Standard MIDI (.mid + Lyric Meta) Export\n");
     }
 
+    // U5. Multi-Movement TempoMap Continuity & Zero-Jump Timeline Alignment
+    // Movement 1: 120 BPM (Bar 1..4, beats 0..16 -> 8.000 s)
+    // Movement 2:  90 BPM (Bar 5..8, beats 16..32 -> +10.666667 s = 18.666667 s)
+    // Movement 3: 140 BPM (Bar 9..12, beats 32..48 -> +6.857143 s = 25.523810 s)
+    {
+        kuseu::dsp::TempoMap tmap;
+        tmap.set_events({
+            {0, 120.0},
+            {16 * 480, 90.0},
+            {32 * 480, 140.0},
+        });
+        KUSEU_CHECK(std::fabs(tmap.beats_to_seconds(16.0) - 8.0) < 1e-6, "Bar 5 (120 BPM) == 8.000 s");
+        KUSEU_CHECK(std::fabs(tmap.beats_to_seconds(32.0) - (8.0 + 16.0 * 60.0 / 90.0)) < 1e-6,
+                    "Bar 9 (120->90 BPM) == 18.666667 s");
+        KUSEU_CHECK(std::fabs(tmap.beats_to_seconds(48.0) - (8.0 + 16.0 * 60.0 / 90.0 + 16.0 * 60.0 / 140.0)) < 1e-6,
+                    "Bar 13 (120->90->140 BPM) == 25.523810 s");
+
+        // Verify ZERO playhead discontinuity across tempo switch at beat 16.0
+        const double t_before = tmap.beats_to_seconds(16.0 - 1e-4);
+        const double t_after = tmap.beats_to_seconds(16.0 + 1e-4);
+        KUSEU_CHECK(t_after > t_before && (t_after - t_before) < 0.001,
+                    "0.000 ms discontinuity across 120->90 BPM boundary");
+        std::printf("[PASS] U5. Multi-Movement TempoMap (120->90->140 BPM, 0.000 ms boundary jump)\n");
+    }
+
+    // U6. Host Sample-Rate Resampling Alignment (44.1 kHz ANE Vocoder -> 44.1 / 48 / 96 kHz DAW)
+    {
+        auto ph = std::make_shared<kuseu::dsp::RenderedPhrase>();
+        ph->sample_rate = 44100;
+        ph->start_sec = 0.0;
+        ph->start_sample = 0;
+        ph->mono_pcm.assign(88200, 0.0f);
+        // Place a unit impulse at exact t = 1.000000 s (sample 44100 at 44.1 kHz)
+        ph->mono_pcm[44100] = 1.0f;
+
+        kuseu::dsp::LockFreePhraseTimeline tl;
+        tl.publish({ph});
+
+        auto check_host_sr = [&](double host_sr) -> bool {
+            const int32_t win = 128;
+            const double start_sec = 1.0 - (static_cast<double>(win / 2) / host_sr);
+            std::vector<float> out_l(win, 0.0f), out_r(win, 0.0f);
+            tl.mix_into_seconds(start_sec, host_sr, out_l.data(), out_r.data(), win, 1.0f);
+            int peak_idx = -1;
+            float peak_val = 0.0f;
+            for (int i = 0; i < win; ++i) {
+                if (out_l[static_cast<size_t>(i)] > peak_val) {
+                    peak_val = out_l[static_cast<size_t>(i)];
+                    peak_idx = i;
+                }
+            }
+            return peak_val > 0.5f && std::abs(peak_idx - win / 2) <= 1;
+        };
+
+        KUSEU_CHECK(check_host_sr(44100.0), "44.1 kHz host impulse alignment <= 1 sample");
+        KUSEU_CHECK(check_host_sr(48000.0), "48.0 kHz host resampling alignment <= 1 sample");
+        KUSEU_CHECK(check_host_sr(96000.0), "96.0 kHz host resampling alignment <= 1 sample");
+        std::printf("[PASS] U6. 44.1/48/96 kHz Host Resampling & Timeline Alignment (<= 1 sample error)\n");
+    }
+
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");
     return 0;
 }

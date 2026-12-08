@@ -132,13 +132,18 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
 
     const bool daw_playing = data.processContext && (data.processContext->state & ProcessContext::kPlaying);
     if (session_ && daw_playing) {
-        const double bpm = (data.processContext->state & ProcessContext::kTempoValid && data.processContext->tempo > 0.0)
-                               ? data.processContext->tempo
-                               : 135.0;
-        const int64_t playhead_44k = (data.processContext->state & ProcessContext::kProjectTimeMusicValid)
-                                         ? static_cast<int64_t>(data.processContext->projectTimeMusic * (60.0 / bpm) * 44100.0)
-                                         : data.processContext->projectTimeSamples;
-        session_->timeline().mix_into(playhead_44k, out_l, out_r, data.numSamples, gain_ * expression_);
+        // Tempo-change-safe playhead in seconds:
+        // 1. If a multi-movement TempoMap is published and projectTimeMusic is valid, integrate piecewise TempoMap.
+        // 2. Otherwise use projectTimeSamples / sample_rate_ (true elapsed host samples — NEVER jumps on tempo changes!).
+        double playhead_sec = 0.0;
+        auto tmap = session_->timeline().load_tempo_map();
+        if (tmap && (data.processContext->state & ProcessContext::kProjectTimeMusicValid)) {
+            playhead_sec = tmap->beats_to_seconds(data.processContext->projectTimeMusic);
+        } else {
+            playhead_sec = static_cast<double>(data.processContext->projectTimeSamples) / sample_rate_;
+        }
+        session_->timeline().mix_into_seconds(
+            playhead_sec, sample_rate_, out_l, out_r, data.numSamples, gain_ * expression_);
     }
 
     // Only play live sine audition monitor when DAW transport is stopped,

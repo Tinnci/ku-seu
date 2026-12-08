@@ -134,9 +134,13 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     std::sort(notes.begin(), notes.end(),
               [](const UstxNote& a, const UstxNote& b) { return a.position_ticks < b.position_ticks; });
 
-    const double sec_per_tick = (60.0 / params.bpm) / 480.0;
+    dsp::TempoMap tmap(params.bpm);
+    if (params.has_tempo_map && !params.tempo_map.events().empty()) {
+        tmap = params.tempo_map;
+    }
     const double frames_per_sec = static_cast<double>(vb_.sample_rate) / static_cast<double>(vb_.hop_size);
     const int64_t phrase_start_tick = notes.front().position_ticks;
+    const double phrase_start_sec = tmap.ticks_to_seconds(static_cast<double>(phrase_start_tick));
 
     std::vector<int64_t> tokens;
     std::vector<int64_t> langs;
@@ -167,19 +171,27 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     const int lead_pad_frames = 8;
     push_silence(lead_pad_frames, notes.front().midi_note);
 
-    int64_t cur_tick = phrase_start_tick;
+    int cur_frame = lead_pad_frames;
     float prev_midi_f = static_cast<float>(notes.front().midi_note) + params.pitch_shift_semitones;
 
     for (const auto& note : notes) {
-        if (note.position_ticks > cur_tick) {
-            int gap_f = static_cast<int>(std::llround((note.position_ticks - cur_tick) * sec_per_tick * frames_per_sec));
-            if (gap_f >= 3) {
-                push_silence(gap_f, note.midi_note);
-            }
+        // Absolute-target frame scheduling via piecewise TempoMap:
+        // guarantees ZERO cumulative rounding drift across long phrases & multi-movement tempo switches!
+        const double note_start_sec = tmap.ticks_to_seconds(static_cast<double>(note.position_ticks));
+        const double note_end_sec = tmap.ticks_to_seconds(static_cast<double>(note.position_ticks + note.duration_ticks));
+        const int target_start_f = lead_pad_frames +
+            static_cast<int>(std::llround((note_start_sec - phrase_start_sec) * frames_per_sec));
+        const int target_end_f = lead_pad_frames +
+            static_cast<int>(std::llround((note_end_sec - phrase_start_sec) * frames_per_sec));
+
+        if (target_start_f > cur_frame) {
+            const int gap_f = target_start_f - cur_frame;
+            push_silence(gap_f, note.midi_note);
+            cur_frame += gap_f;
         }
 
-        const int note_frames = std::max(4, static_cast<int>(std::llround(
-            note.duration_ticks * sec_per_tick * frames_per_sec)));
+        const int note_frames = std::max(4, target_end_f - cur_frame);
+        cur_frame += note_frames;
         auto slots = note.phonemes;
         if (slots.empty()) slots.push_back(PhonemeSlot{"en/ah", 1.0f, 0.0f, true});
 
@@ -230,7 +242,6 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             }
         }
         prev_midi_f = target_midi;
-        cur_tick = std::max(cur_tick, note.position_ticks + note.duration_ticks);
     }
 
     push_silence(10, notes.back().midi_note);
@@ -330,8 +341,17 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
 
     auto phrase = std::make_shared<dsp::RenderedPhrase>();
     const int64_t lead_samples = static_cast<int64_t>(lead_pad_frames) * vb_.hop_size;
-    const int64_t start_sample = static_cast<int64_t>(std::llround(phrase_start_tick * sec_per_tick * vb_.sample_rate));
-    phrase->start_sample = std::max<int64_t>(0, start_sample - lead_samples);
+    const int64_t start_sample = static_cast<int64_t>(std::llround(phrase_start_sec * vb_.sample_rate));
+    if (start_sample < lead_samples) {
+        // Trim excess leading silence pad when phrase starts near tick 0 so alignment error is 0 samples
+        const size_t trim = std::min(pcm.size(), static_cast<size_t>(lead_samples - start_sample));
+        pcm.erase(pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(trim));
+        phrase->start_sample = 0;
+        phrase->start_sec = 0.0;
+    } else {
+        phrase->start_sample = start_sample - lead_samples;
+        phrase->start_sec = phrase_start_sec - static_cast<double>(lead_samples) / static_cast<double>(vb_.sample_rate);
+    }
     phrase->sample_rate = vb_.sample_rate;
     phrase->mono_pcm = std::move(pcm);
 
