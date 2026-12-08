@@ -264,8 +264,28 @@ static int run_portable_unit_tests() {
         KUSEU_CHECK(gyt.compliant && std::fabs(gyt.integrated_lufs - (-24.0)) <= 0.5, "GY/T 262 == -24.0 LKFS");
         KUSEU_CHECK(gyt.true_peak_dbtp <= -2.0 + 0.05, "GY/T 262 True Peak <= -2.0 dBTP");
 
-        std::printf("[PASS] U9. Broadcast Loudness Gate (BS.1770-4 cal, EBU R128 %.2f LUFS / %.2f dBTP, GY/T 262 %.2f LKFS / %.2f dBTP)\n",
-                    r128.integrated_lufs, r128.true_peak_dbtp, gyt.integrated_lufs, gyt.true_peak_dbtp);
+        // 4. OLA Seam Click/Pop Detector + YIN F0 Pitch Accuracy Gate (<= 15 cents RMSE)
+        KUSEU_CHECK(kuseu::dsp::detect_click_pop_spikes(raw.data(), raw.size()) == 0, "clean audio has 0 clicks");
+        std::vector<float> glitch = raw;
+        glitch[10000] = 0.95f;
+        glitch[10001] = -0.95f;
+        KUSEU_CHECK(kuseu::dsp::detect_click_pop_spikes(glitch.data(), glitch.size()) >= 1, "click detector catches seam glitch");
+
+        auto f0_track = kuseu::diffsinger::VocalImporter::extract_f0_yin(raw.data(), raw.size(), 44100, 512);
+        double sq_cents = 0.0;
+        int n_voiced = 0;
+        for (float hz : f0_track) {
+            if (hz > 100.0f) {
+                double cents = 1200.0 * std::log2(static_cast<double>(hz) / 440.0);
+                sq_cents += cents * cents;
+                n_voiced++;
+            }
+        }
+        const double f0_rmse_cents = (n_voiced > 0) ? std::sqrt(sq_cents / n_voiced) : 999.0;
+        KUSEU_CHECK(n_voiced > 50 && f0_rmse_cents <= 15.0, "YIN F0 RMSE <= 15 cents");
+
+        std::printf("[PASS] U9. Broadcast Loudness + Click/Pop + F0 Gate (EBU R128 %.2f LUFS, GY/T 262 %.2f LKFS, F0 RMSE %.2f cents)\n",
+                    r128.integrated_lufs, gyt.integrated_lufs, f0_rmse_cents);
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");
@@ -381,8 +401,21 @@ int main(int argc, char** argv) {
             "{\"start_note\":0,\"count\":12,\"steps\":20,\"wav_out\":\"" + wav_out.string() + "\"}");
         KUSEU_CHECK(r_ren.find("\"ok\":true") != std::string::npos && r_ren.find("\"wav_saved\":true") != std::string::npos,
                     "full in-process C++ DiffSinger + M6 ANE Vocoder render succeeded");
+        KUSEU_CHECK(r_ren.find("\"compliant\":true") != std::string::npos,
+                    "real M6 ANE singing render passed BS.1770-4 broadcast compliance");
         KUSEU_CHECK(fs::exists(wav_out) && fs::file_size(wav_out) > 44100, "real 44.1kHz WAV written");
-        std::printf("[PASS] 4. Full In-Process C++ DiffSinger + ANE Vocoder + Agentic Server:\n       %s\n", r_ren.c_str());
+
+        // Hard audio quality gate on actual rendered 44.1 kHz ANE singing WAV (zero NaN, zero OLA clicks, <= -1 dBTP)
+        std::vector<float> rendered_pcm;
+        int rendered_sr = 44100;
+        KUSEU_CHECK(kuseu::diffsinger::AneHiFiSampler::read_wav_mono(wav_out, rendered_pcm, rendered_sr),
+                    "read rendered ANE singing WAV");
+        auto aq = kuseu::dsp::analyze_broadcast_audio(
+            rendered_pcm.data(), rendered_pcm.size(), rendered_sr, kuseu::dsp::LoudnessStandard::VocalStem);
+        KUSEU_CHECK(aq.compliant && aq.nan_count == 0 && aq.click_count == 0 && aq.true_peak_dbtp <= -1.0,
+                    "real ANE singing WAV passed zero-click, zero-NaN & True-Peak <= -1.0 dBTP gate");
+        std::printf("[PASS] 4. Full In-Process C++ DiffSinger + ANE Vocoder + Broadcast QA Gate (clicks=%d, %.2f LUFS, %.2f dBTP):\n       %s\n",
+                    aq.click_count, aq.integrated_lufs, aq.true_peak_dbtp, r_ren.c_str());
 
         srv.stop();
     }

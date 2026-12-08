@@ -53,8 +53,23 @@ struct AudioQualityReport {
     double dc_offset = 0.0;
     int nan_count = 0;
     int clip_count = 0;
+    int click_count = 0;
     bool compliant = true;
 };
+
+// Detects severe discontinuous click/pop / Overlap-Add seam glitches via 1st-order derivative spikes.
+inline int detect_click_pop_spikes(const float* pcm, size_t n, float diff_threshold = 0.65f) noexcept {
+    if (!pcm || n < 2) return 0;
+    int spikes = 0;
+    for (size_t i = 1; i < n; ++i) {
+        if (std::isfinite(pcm[i]) && std::isfinite(pcm[i - 1])) {
+            if (std::fabs(pcm[i] - pcm[i - 1]) > diff_threshold) {
+                spikes++;
+            }
+        }
+    }
+    return spikes;
+}
 
 namespace detail {
 
@@ -160,6 +175,7 @@ inline AudioQualityReport analyze_broadcast_audio(
         if (a >= 0.9999) r.clip_count++;
     }
     r.dc_offset = sum / static_cast<double>(n);
+    r.click_count = detect_click_pop_spikes(pcm, n);
     r.sample_peak_dbfs = (spk > 1e-9) ? (20.0 * std::log10(spk)) : -120.0;
     const double tpk = detail::measure_true_peak_linear(pcm, n);
     r.true_peak_dbtp = (tpk > 1e-9) ? (20.0 * std::log10(tpk)) : -120.0;
@@ -239,6 +255,7 @@ inline AudioQualityReport analyze_broadcast_audio(
 
     const auto spec = loudness_spec(standard);
     r.compliant = (r.nan_count == 0) &&
+                  (r.click_count == 0) &&
                   (std::fabs(r.dc_offset) < 1e-2) &&
                   (standard == LoudnessStandard::Off ||
                    (r.true_peak_dbtp <= spec.max_true_peak_dbtp + 0.15 &&
