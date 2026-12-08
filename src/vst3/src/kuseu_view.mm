@@ -6,6 +6,7 @@
 #include "kuseu/agent/agent_server.hpp"
 #include "kuseu/diffsinger/timbre_space.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
+#include "kuseu/log/logger.hpp"
 #include "kuseu/vst3/plugin_ids.hpp"
 #include "pluginterfaces/gui/iplugview.h"
 
@@ -361,9 +362,7 @@ struct StudioSnapshot {
             NSError* err = nil;
             id<MTLLibrary> lib = [_device newLibraryWithSource:kMetalShaderSrc options:nil error:&err];
             if (!lib) {
-                std::fprintf(stderr, "[kuseu::ui] MSL compile error: %s\n",
-                             err ? [[err localizedDescription] UTF8String] : "nil");
-                std::fflush(stderr);
+                KUSEU_LOG(Error, "ui", "msl_compile_error", err ? [[err localizedDescription] UTF8String] : "nil");
             } else {
                 MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
                 desc.vertexFunction = [lib newFunctionWithName:@"vs_main"];
@@ -376,9 +375,7 @@ struct StudioSnapshot {
                 desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 _pipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
                 if (!_pipeline) {
-                    std::fprintf(stderr, "[kuseu::ui] Pipeline error: %s\n",
-                                 err ? [[err localizedDescription] UTF8String] : "nil");
-                    std::fflush(stderr);
+                    KUSEU_LOG(Error, "ui", "pipeline_error", err ? [[err localizedDescription] UTF8String] : "nil");
                 }
 
                 // Timbre Space volumetric spotlight background pipeline
@@ -2311,17 +2308,17 @@ struct StudioSnapshot {
     [self syncMetalDrawableSize];
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
     if (!drawable) {
-        std::fprintf(stderr, "[kuseu::ui] WARN: nextDrawable returned nil (bounds=%.0fx%.0f, drawable=%.0fx%.0f)\n",
-                     W, H, _metalLayer.drawableSize.width, _metalLayer.drawableSize.height);
+        KUSEU_LOG_THROTTLED(Warn, 5000, "ui", "next_drawable_nil", "CAMetalLayer nextDrawable returned nil");
         return;
     }
     static bool s_logged_first = false;
     if (!s_logged_first) {
         s_logged_first = true;
-        std::fprintf(stderr, "[kuseu::ui] Metal frame OK: bounds=%.0fx%.0f drawable=%.0fx%.0f verts=%zu notes=%zu\n",
-                     W, H, _metalLayer.drawableSize.width, _metalLayer.drawableSize.height,
-                     verts.size(), _notes.size());
-        std::fflush(stderr);
+        char kv[160];
+        std::snprintf(kv, sizeof(kv), "\"w\":%.0f,\"h\":%.0f,\"dw\":%.0f,\"dh\":%.0f,\"verts\":%zu,\"notes\":%zu",
+                      W, H, _metalLayer.drawableSize.width, _metalLayer.drawableSize.height,
+                      verts.size(), _notes.size());
+        KUSEU_LOG_KV(Info, "ui", "metal_frame_ok", "", 0, kv);
     }
 
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];

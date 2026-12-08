@@ -1,4 +1,5 @@
 #include "kuseu/diffsinger/full_engine.hpp"
+#include "kuseu/log/logger.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,13 +33,13 @@ bool FullDiffSingerEngine::load(const std::filesystem::path& voicebank_dir,
     namespace fs = std::filesystem;
     auto vb_opt = load_voicebank(voicebank_dir);
     if (!vb_opt) {
-        std::fprintf(stderr, "[kuseu::ds] Failed to load voicebank at %s\n", voicebank_dir.c_str());
+        KUSEU_LOG(Error, "ds", "voicebank_load_failed", voicebank_dir.string());
         return false;
     }
     vb_ = std::move(*vb_opt);
 
     if (!phonemizer_.load_from_voicebank(vb_)) {
-        std::fprintf(stderr, "[kuseu::ds] Failed to load dictionaries from %s\n", voicebank_dir.c_str());
+        KUSEU_LOG(Error, "ds", "dictionary_load_failed", voicebank_dir.string());
         return false;
     }
 
@@ -110,18 +111,21 @@ bool FullDiffSingerEngine::load(const std::filesystem::path& voicebank_dir,
             ort_->variance_sess = std::make_unique<Ort::Session>(ort_->env, vb_.variance_model.c_str(), opts);
         }
     } catch (const std::exception& ex) {
-        std::fprintf(stderr, "[kuseu::ds] ORT session load error: %s\n", ex.what());
+        KUSEU_LOG(Error, "ds", "ort_session_error", ex.what());
         return false;
     }
 #endif
 
     if (!compiled_ane_vocoder_dir.empty() && fs::exists(compiled_ane_vocoder_dir / "model.mil")) {
         if (!ane_vocoder_.load(compiled_ane_vocoder_dir)) {
-            std::fprintf(stderr, "[kuseu::ds] Failed to load ANE vocoder from %s\n",
-                         compiled_ane_vocoder_dir.c_str());
+            KUSEU_LOG(Error, "ds", "ane_vocoder_load_failed", compiled_ane_vocoder_dir.string());
             return false;
         }
     }
+    KUSEU_LOG_KV(Info, "ds", "engine_loaded", vb_.name, 0,
+                 std::string("\"ane_acoustic\":") + (ane_acoustic_.is_loaded() ? "true" : "false")
+                     + ",\"ane_vocoder\":" + (ane_vocoder_.is_loaded() ? "true" : "false")
+                     + ",\"voice_colors\":" + std::to_string(voice_color_embeds_.size()));
     return is_loaded();
 }
 
@@ -157,6 +161,9 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     FullSynthStats* out_stats) {
     if (!is_loaded() || notes.empty()) return nullptr;
 
+    const uint64_t trace_id = kuseu::log::Logger::instance().next_trace_id();
+    kuseu::log::TraceSpan synth_span(trace_id, "ds", "render_phrase");
+    synth_span.add_field("notes", static_cast<int64_t>(notes.size()));
     const auto t_all0 = std::chrono::steady_clock::now();
 
     const auto t_ph0 = std::chrono::steady_clock::now();
@@ -439,6 +446,19 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
     }
     phrase->sample_rate = vb_.sample_rate;
     phrase->mono_pcm = std::move(pcm);
+
+    synth_span.add_field("phonemize_ms", phonemize_ms);
+    synth_span.add_field("frontend_ms", frontend_ms);
+    synth_span.add_field("acoustic_ms", acoustic_ms);
+    synth_span.add_field("nsf_ms", vstats.nsf_ms);
+    synth_span.add_field("vocoder_ms", vstats.ane_ms);
+    synth_span.add_field("frames", static_cast<int64_t>(num_frames));
+    synth_span.add_field("samples", static_cast<int64_t>(phrase->mono_pcm.size()));
+    synth_span.add_field("lufs", aq.integrated_lufs);
+    synth_span.add_field("true_peak_dbtp", aq.true_peak_dbtp);
+    synth_span.add_field("clicks", static_cast<int64_t>(aq.click_count));
+    synth_span.add_bool("ane_acoustic", used_ane_ac);
+    synth_span.add_bool("compliant", aq.compliant);
 
     if (out_stats) {
         out_stats->phonemize_ms = phonemize_ms;

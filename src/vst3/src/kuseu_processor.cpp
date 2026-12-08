@@ -1,6 +1,7 @@
 #include "kuseu_processor.hpp"
 
 #include "kuseu/ane/ane_runtime.hpp"
+#include "kuseu/log/logger.hpp"
 #include "base/source/fstreamer.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
@@ -35,6 +36,8 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
     // Start embedded Agentic HTTP/JSON Server (59990 for stable, 59991 for dev channel)
     agent_server_ = std::make_unique<agent::AgentHttpServer>(session_, KUSEU_DEFAULT_AGENT_PORT);
     agent_server_->start();
+    KUSEU_LOG_KV(Info, "vst3", "processor_init", "ku-seu VST3 initialized", 0,
+                 "\"agent_port\":" + std::to_string(KUSEU_DEFAULT_AGENT_PORT));
 
     // Non-blocking background initialization of Chiaki voicebank + ANE vocoder + initial phrase render
     ane_worker_ = std::thread([this]() {
@@ -72,6 +75,9 @@ tresult PLUGIN_API KuSeuProcessor::setActive(TBool state) {
 
 tresult PLUGIN_API KuSeuProcessor::setupProcessing(ProcessSetup& newSetup) {
     sample_rate_ = newSetup.sampleRate > 0.0 ? newSetup.sampleRate : 44100.0;
+    KUSEU_LOG_KV(Info, "vst3", "setup_processing", "", 0,
+                 "\"sample_rate\":" + std::to_string(sample_rate_)
+                     + ",\"max_block\":" + std::to_string(newSetup.maxSamplesPerBlock));
     return AudioEffect::setupProcessing(newSetup);
 }
 
@@ -141,6 +147,14 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
     }
 
     const bool daw_playing = data.processContext && (data.processContext->state & ProcessContext::kPlaying);
+    static bool s_prev_playing = false;
+    if (daw_playing != s_prev_playing) {
+        s_prev_playing = daw_playing;
+        const double beat = data.processContext ? data.processContext->projectTimeMusic : 0.0;
+        const double bpm = data.processContext ? data.processContext->tempo : 0.0;
+        KUSEU_RT_LOG(Info, "vst3", daw_playing ? "transport_play" : "transport_stop",
+                     beat, bpm, static_cast<int64_t>(data.numSamples), static_cast<int64_t>(sample_rate_));
+    }
     if (session_ && daw_playing) {
         // Tempo-change-safe playhead in seconds:
         // 1. If a multi-movement TempoMap is published and projectTimeMusic is valid, integrate piecewise TempoMap.

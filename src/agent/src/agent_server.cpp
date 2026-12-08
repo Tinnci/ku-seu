@@ -2,6 +2,7 @@
 #include "kuseu/diffsinger/choir_engine.hpp"
 #include "kuseu/dsp/midi_writer.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
+#include "kuseu/log/logger.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -195,6 +196,32 @@ std::string VocalSession::handle_http_request(const std::string& method,
         }
         ss << "]}";
         return ss.str();
+    }
+
+    if (method == "GET" && route == "/v1/logs") {
+        size_t limit = 100;
+        kuseu::log::Level min_lvl = kuseu::log::Level::Trace;
+        std::string mod_filter;
+        if (auto p = query.find("limit="); p != std::string::npos) {
+            limit = static_cast<size_t>(std::clamp(std::atoi(query.c_str() + p + 6), 1, 512));
+        }
+        if (auto p = query.find("level="); p != std::string::npos) {
+            auto end = query.find('&', p + 6);
+            min_lvl = kuseu::log::parse_level(query.substr(p + 6, end == std::string::npos ? std::string::npos : end - (p + 6)), kuseu::log::Level::Trace);
+        }
+        if (auto p = query.find("mod="); p != std::string::npos) {
+            auto end = query.find('&', p + 4);
+            mod_filter = query.substr(p + 4, end == std::string::npos ? std::string::npos : end - (p + 4));
+        }
+        return kuseu::log::Logger::instance().recent_logs_json(limit, min_lvl, mod_filter);
+    }
+
+    if (method == "POST" && route == "/v1/logs/level") {
+        std::string lvl_str = json_get_string(body, "level", "info");
+        auto lvl = kuseu::log::parse_level(lvl_str, kuseu::log::Level::Info);
+        kuseu::log::Logger::instance().set_level(lvl);
+        KUSEU_LOG(Info, "agent", "log_level_changed", kuseu::log::level_name(lvl));
+        return std::string("{\"ok\":true,\"level\":\"") + kuseu::log::level_name(lvl) + "\"}";
     }
 
     if (method == "POST" && route == "/v1/singers/load") {

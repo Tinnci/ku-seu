@@ -83,7 +83,9 @@ void print_usage() {
         "  ustx load <path.ustx>                     Load OpenUtau .ustx project into ku-seu\n"
         "  ustx save <path.ustx>                     Save current project with phoneme overrides to .ustx\n"
         "  midi export <path.mid>                    Export notes + lyrics as Standard MIDI (.mid) for DAW tracks\n"
-        "  render [start_note] [count] [wav_out]     Synthesize via DiffSinger + Apple M6 ANE Vocoder\n");
+        "  render [start_note] [count] [wav_out]     Synthesize via DiffSinger + Apple M6 ANE Vocoder\n"
+        "  logs [limit] [level] [mod]                Inspect recent structured JSONL diagnostic logs\n"
+        "  logs level <trace|debug|info|warn|error>  Change runtime log level without restarting DAW\n");
 }
 
 } // namespace
@@ -111,6 +113,17 @@ int main(int argc, char** argv) {
     }
     if (cmd == "status") {
         return http_call(port, "GET", "/v1/status", "");
+    }
+    if (cmd == "logs") {
+        if (argi + 1 < argc && std::strcmp(argv[argi], "level") == 0) {
+            return http_call(port, "POST", "/v1/logs/level",
+                             "{\"level\":\"" + json_esc(argv[argi + 1]) + "\"}");
+        }
+        int lim = (argi < argc) ? std::atoi(argv[argi++]) : 50;
+        std::string q = "/v1/logs?limit=" + std::to_string(lim);
+        if (argi < argc) q += "&level=" + std::string(argv[argi++]);
+        if (argi < argc) q += "&mod=" + std::string(argv[argi++]);
+        return http_call(port, "GET", q, "");
     }
     if (cmd == "singers" && argi < argc) {
         std::string sub = argv[argi++];

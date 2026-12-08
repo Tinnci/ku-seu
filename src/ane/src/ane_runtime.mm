@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 
 #include "kuseu/ane/ane_runtime.hpp"
+#include "kuseu/log/logger.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -106,7 +107,7 @@ bool AneKernel::eval() {
             21, @{}, impl_->request, &err);
         stats_.eval_ms = ticks_to_ms(mach_absolute_time() - t0);
         if (!ok && err) {
-            std::fprintf(stderr, "[kuseu::ane] eval error: %s\n", [[err description] UTF8String]);
+            KUSEU_LOG(Error, "ane", "eval_error", [[err description] UTF8String]);
         }
         return ok == YES;
     }
@@ -134,7 +135,7 @@ bool AneRuntime::init() {
         "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine",
         RTLD_NOW);
     if (!handle) {
-        std::fprintf(stderr, "[kuseu::ane] Failed to dlopen AppleNeuralEngine.framework\n");
+        KUSEU_LOG(Error, "ane", "dlopen_failed", "Failed to dlopen AppleNeuralEngine.framework");
         return false;
     }
 
@@ -144,7 +145,7 @@ bool AneRuntime::init() {
     g_ANEIO    = NSClassFromString(@"_ANEIOSurfaceObject");
 
     if (!g_ANEDesc || !g_ANEInMem || !g_ANEReq || !g_ANEIO) {
-        std::fprintf(stderr, "[kuseu::ane] Failed to resolve private ANE Objective-C classes\n");
+        KUSEU_LOG(Error, "ane", "class_resolve_failed", "Failed to resolve private ANE Objective-C classes");
         return false;
     }
 
@@ -174,14 +175,14 @@ std::unique_ptr<AneKernel> AneRuntime::compile(
             g_ANEDesc, @selector(modelWithMILText:weights:optionsPlist:),
             mil_data, wdict.count > 0 ? wdict : @{}, nil);
         if (!desc) {
-            std::fprintf(stderr, "[kuseu::ane] modelWithMILText:weights:optionsPlist: returned nil\n");
+            KUSEU_LOG(Error, "ane", "descriptor_nil", "modelWithMILText:weights:optionsPlist: returned nil");
             return nullptr;
         }
 
         id mdl = ((id (*)(Class, SEL, id))objc_msgSend)(
             g_ANEInMem, @selector(inMemoryModelWithDescriptor:), desc);
         if (!mdl) {
-            std::fprintf(stderr, "[kuseu::ane] inMemoryModelWithDescriptor: returned nil\n");
+            KUSEU_LOG(Error, "ane", "model_nil", "inMemoryModelWithDescriptor: returned nil");
             return nullptr;
         }
 
@@ -212,8 +213,7 @@ std::unique_ptr<AneKernel> AneRuntime::compile(
             mdl, @selector(compileWithQoS:options:error:), 21, @{}, &err);
         stats.compile_ms = ticks_to_ms(mach_absolute_time() - tc0);
         if (!compiled) {
-            std::fprintf(stderr, "[kuseu::ane] compile failed: %s\n",
-                         err ? [[err description] UTF8String] : "unknown");
+            KUSEU_LOG(Error, "ane", "compile_failed", err ? [[err description] UTF8String] : "unknown");
             [fm removeItemAtPath:tmp_dir error:nil];
             return nullptr;
         }
@@ -229,13 +229,18 @@ std::unique_ptr<AneKernel> AneRuntime::compile(
         }
         stats.load_ms = ticks_to_ms(mach_absolute_time() - tl0);
         if (!loaded) {
-            std::fprintf(stderr, "[kuseu::ane] load failed: %s\n",
-                         err ? [[err description] UTF8String] : "unknown");
+            KUSEU_LOG(Error, "ane", "load_failed", err ? [[err description] UTF8String] : "unknown");
             [fm removeItemAtPath:tmp_dir error:nil];
             return nullptr;
         }
 
         compile_count_++;
+        {
+            char kv[128];
+            std::snprintf(kv, sizeof(kv), "\"compile_ms\":%.2f,\"load_ms\":%.2f,\"compile_idx\":%d",
+                          stats.compile_ms, stats.load_ms, compile_count_);
+            KUSEU_LOG_KV(Info, "ane", "kernel_ready", "", 0, kv);
+        }
 
         auto impl = std::make_unique<AneKernel::Impl>();
         impl->model = mdl;

@@ -84,6 +84,7 @@ add_library(kuseu_ane STATIC
 )
 target_include_directories(kuseu_ane PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/ane/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/include
 )
 target_compile_options(kuseu_ane PRIVATE -fobjc-arc -O3 -Wall -Wextra)
 target_link_libraries(kuseu_ane PUBLIC

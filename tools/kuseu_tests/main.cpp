@@ -11,6 +11,7 @@
 #include "kuseu/dsp/midi_writer.hpp"
 #include "kuseu/dsp/nsf_source.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
+#include "kuseu/log/logger.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -354,6 +355,55 @@ static int run_portable_unit_tests() {
         } else {
             std::printf("[PASS] U12. Timbre Space Voice Code (%s, CRC8 verified)\n", code.c_str());
         }
+    }
+
+    // U13. Structured Logger (RT-Safe SPSC burst, JSONL Rotation, TraceSpan & /v1/logs HTTP API)
+    {
+        namespace fs = std::filesystem;
+        auto& lg = kuseu::log::Logger::instance();
+        const auto prev_path = lg.log_file_path();
+        const fs::path tmp_log = fs::temp_directory_path() / "kuseu_test_rotate.jsonl";
+        std::error_code ec;
+        fs::remove(tmp_log, ec);
+        fs::remove(fs::path(tmp_log.string() + ".1"), ec);
+
+        lg.set_log_file_path(tmp_log);
+        lg.set_max_file_bytes(2048); // Small threshold to deterministically exercise rotation
+        lg.set_level(kuseu::log::Level::Debug);
+
+        // 1. RT-Safe SPSC burst (64 events pushed lock-free from simulated audio thread)
+        for (int i = 0; i < 64; ++i) {
+            KUSEU_RT_LOG(Info, "vst3", "rt_probe", static_cast<double>(i), 44100.0, i, 512);
+        }
+        lg.flush_rt();
+        KUSEU_CHECK(lg.rt_dropped_count() == 0, "RT-Safe SPSC zero drops on 64-event burst");
+
+        // 2. Scoped TraceSpan + JSONL file rotation
+        {
+            uint64_t tid = lg.next_trace_id();
+            kuseu::log::TraceSpan sp(tid, "ds", "unit_span");
+            sp.add_field("frames", static_cast<int64_t>(256));
+            sp.add_bool("ane", true);
+        }
+        KUSEU_CHECK(fs::exists(tmp_log) && fs::exists(fs::path(tmp_log.string() + ".1")),
+                    "Rotating JSONL file rolled over to .1");
+
+        // 3. HTTP /v1/logs & /v1/logs/level endpoints
+        auto sess = std::make_shared<kuseu::agent::VocalSession>();
+        auto r_logs = sess->handle_http_request("GET", "/v1/logs?limit=20&mod=ds", "");
+        KUSEU_CHECK(r_logs.find("\"unit_span\"") != std::string::npos, "GET /v1/logs returns structured TraceSpan");
+        auto r_lvl = sess->handle_http_request("POST", "/v1/logs/level", "{\"level\":\"warn\"}");
+        KUSEU_CHECK(r_lvl.find("\"level\":\"WARN\"") != std::string::npos, "POST /v1/logs/level updates runtime level");
+
+        // Restore defaults
+        lg.set_level(kuseu::log::Level::Info);
+        lg.set_max_file_bytes(5 * 1024 * 1024);
+        lg.set_log_file_path(prev_path);
+        fs::remove(tmp_log, ec);
+        fs::remove(fs::path(tmp_log.string() + ".1"), ec);
+        fs::remove(fs::path(tmp_log.string() + ".2"), ec);
+        fs::remove(fs::path(tmp_log.string() + ".3"), ec);
+        std::printf("[PASS] U13. Structured Logger (RT-Safe SPSC 0 drops, JSONL rotation, TraceSpan & /v1/logs API)\n");
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");
