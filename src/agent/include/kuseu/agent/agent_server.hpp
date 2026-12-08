@@ -38,6 +38,26 @@ public:
     diffsinger::UstxProject& project_locked() noexcept { return project_; }
     const diffsinger::FullSynthStats& last_stats_locked() const noexcept { return last_stats_; }
 
+    // Lock-free DAW transport & audio meter telemetry written by VST3 audio thread, read by Metal UI
+    void update_daw_telemetry(bool playing, double beat, double bpm, float peak_l, float peak_r) noexcept {
+        daw_playing_.store(playing, std::memory_order_relaxed);
+        daw_beat_.store(beat, std::memory_order_relaxed);
+        if (bpm > 10.0) daw_bpm_.store(bpm, std::memory_order_relaxed);
+        // Hold peak until UI reads & decays, or take max
+        float prev_l = daw_peak_l_.load(std::memory_order_relaxed);
+        if (peak_l > prev_l) daw_peak_l_.store(peak_l, std::memory_order_relaxed);
+        float prev_r = daw_peak_r_.load(std::memory_order_relaxed);
+        if (peak_r > prev_r) daw_peak_r_.store(peak_r, std::memory_order_relaxed);
+        daw_connected_.store(true, std::memory_order_relaxed);
+    }
+
+    bool daw_connected() const noexcept { return daw_connected_.load(std::memory_order_relaxed); }
+    bool daw_playing() const noexcept { return daw_playing_.load(std::memory_order_relaxed); }
+    double daw_beat() const noexcept { return daw_beat_.load(std::memory_order_relaxed); }
+    double daw_bpm() const noexcept { return daw_bpm_.load(std::memory_order_relaxed); }
+    float take_daw_peak_l() noexcept { return daw_peak_l_.exchange(0.0f, std::memory_order_relaxed); }
+    float take_daw_peak_r() noexcept { return daw_peak_r_.exchange(0.0f, std::memory_order_relaxed); }
+
 private:
     std::mutex mu_;
     diffsinger::FullDiffSingerEngine engine_;
@@ -46,6 +66,13 @@ private:
     diffsinger::FullSynthStats last_stats_{};
     dsp::LockFreePhraseTimeline timeline_;
     std::atomic<uint64_t> revision_{0};
+
+    std::atomic<bool> daw_connected_{false};
+    std::atomic<bool> daw_playing_{false};
+    std::atomic<double> daw_beat_{0.0};
+    std::atomic<double> daw_bpm_{135.0};
+    std::atomic<float> daw_peak_l_{0.0f};
+    std::atomic<float> daw_peak_r_{0.0f};
 };
 
 // Lightweight zero-dependency local HTTP/JSON server (127.0.0.1:59990) embedded in ku-seu.vst3.

@@ -157,6 +157,24 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
         }
     }
 
+    if (session_) {
+        float peak_l = 0.0f;
+        float peak_r = 0.0f;
+        for (int32 i = 0; i < data.numSamples; ++i) {
+            if (out_l) peak_l = std::max(peak_l, std::fabs(out_l[i]));
+            if (out_r) peak_r = std::max(peak_r, std::fabs(out_r[i]));
+        }
+        const bool playing = data.processContext && (data.processContext->state & ProcessContext::kPlaying);
+        const double bpm = (data.processContext && (data.processContext->state & ProcessContext::kTempoValid) &&
+                            data.processContext->tempo > 0.0)
+                               ? data.processContext->tempo
+                               : 0.0;
+        const double beat = (data.processContext && (data.processContext->state & ProcessContext::kProjectTimeMusicValid))
+                                ? data.processContext->projectTimeMusic
+                                : 0.0;
+        session_->update_daw_telemetry(playing, beat, bpm, peak_l, out_r ? peak_r : peak_l);
+    }
+
     data.outputs[0].silenceFlags = 0;
     return kResultOk;
 }

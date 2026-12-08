@@ -120,11 +120,16 @@ constexpr int kMaxBeats = 380;
     bool _editingPhonemes; // false = lyric edit, true = direct phoneme override edit
     std::string _statusBanner;
 
-    // Live sync with shared VocalSession (so kuseu-cli / AI agent edits appear immediately in UI)
+    // Live sync with shared VocalSession + DAW transport & output peak meters
     std::shared_ptr<kuseu::agent::VocalSession> _session;
     uint64_t _lastSeenRev;
     NSTimer* _syncTimer;
     std::vector<Vertex2D> _lastVerts;
+    bool _dawConnected;
+    bool _dawPlaying;
+    double _dawBeat;
+    float _meterL;
+    float _meterR;
 }
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl;
 - (void)syncMetalDrawableSize;
@@ -155,6 +160,11 @@ constexpr int kMaxBeats = 380;
         _editingPhonemes = false;
         _session = kuseu::agent::global_session();
         _lastSeenRev = 0;
+        _dawConnected = false;
+        _dawPlaying = false;
+        _dawBeat = 0.0;
+        _meterL = 0.0f;
+        _meterR = 0.0f;
         _statusBanner = "Agent API :59990 Ready · Click [Phonemes] or Double-click Note";
 
         _macros[0] = 0.58f; // Tension (Broadway belt warmth)
@@ -239,41 +249,91 @@ constexpr int kMaxBeats = 380;
 
         [self renderFrame];
 
-        // Poll shared VocalSession revision every 250ms so kuseu-cli / agent phoneme edits sync live
+        // 30 Hz lightweight sync with DAW transport/meters, VST3 automation parameters & Agent VocalSession
         __weak KuSeuVocalStudioView* weakSelf = self;
-        _syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer* _Nonnull t) {
+        _syncTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0) repeats:YES block:^(NSTimer* _Nonnull t) {
             (void)t;
             KuSeuVocalStudioView* s = weakSelf;
-            if (!s || !s->_session) return;
-            uint64_t rev = s->_session->revision();
-            if (rev != s->_lastSeenRev) {
-                s->_lastSeenRev = rev;
-                std::lock_guard<std::mutex> lk(s->_session->mutex());
-                const auto& proj = s->_session->project_locked();
-                if (!proj.notes.empty()) {
-                    s->_notes.clear();
-                    s->_projectName = proj.name;
-                    s->_bpm = proj.bpm;
-                    for (const auto& n : proj.notes) {
-                        VocalNote vn;
-                        vn.raw = n;
-                        for (const auto& ph : n.phonemes) {
-                            vn.phonemes.push_back(ph.symbol);
-                            vn.phoneme_ratios.push_back(ph.duration_ratio);
-                        }
-                        vn.vibrato_depth = n.vibrato_depth;
-                        vn.pitch_offset = n.pitch_offset;
-                        s->_notes.push_back(std::move(vn));
+            if (!s) return;
+            bool needsRedraw = false;
+
+            // 1. Pull bidirectional VST3 host automation -> Metal macro sliders
+            if (s->_controller && s->_draggingMacro < 0) {
+                const Steinberg::Vst::ParamID pids[4] = {
+                    kuseu::vst3::kParamTension,
+                    kuseu::vst3::kParamBreathiness,
+                    kuseu::vst3::kParamExpression,
+                    kuseu::vst3::kParamPitchShift,
+                };
+                for (int i = 0; i < 4; ++i) {
+                    float nv = static_cast<float>(s->_controller->getParamNormalized(pids[i]));
+                    if (std::fabs(nv - s->_macros[i]) > 0.002f) {
+                        s->_macros[i] = nv;
+                        needsRedraw = true;
                     }
-                    const auto& st = s->_session->last_stats_locked();
-                    if (st.total_ms > 0.0) {
-                        char b[128];
-                        std::snprintf(b, sizeof(b), "ANE Rendered %.0f ms (Vocoder %.1f ms) · Agent :59990",
-                                      st.total_ms, st.ane_vocoder_ms);
-                        s->_statusBanner = b;
-                    }
-                    [s renderFrame];
                 }
+            }
+
+            // 2. Pull lock-free DAW transport playhead, BPM & stereo peak meters
+            if (s->_session) {
+                const bool conn = s->_session->daw_connected();
+                const bool play = s->_session->daw_playing();
+                const double beat = s->_session->daw_beat();
+                const double bpm = s->_session->daw_bpm();
+                const float pkL = s->_session->take_daw_peak_l();
+                const float pkR = s->_session->take_daw_peak_r();
+
+                if (conn != s->_dawConnected || play != s->_dawPlaying ||
+                    (play && std::fabs(beat - s->_dawBeat) > 0.005)) {
+                    s->_dawConnected = conn;
+                    s->_dawPlaying = play;
+                    s->_dawBeat = beat;
+                    if (conn && bpm > 10.0) s->_bpm = bpm;
+                    needsRedraw = true;
+                }
+                const float nextL = std::max(pkL, s->_meterL * 0.84f);
+                const float nextR = std::max(pkR, s->_meterR * 0.84f);
+                if (std::fabs(nextL - s->_meterL) > 0.004f || std::fabs(nextR - s->_meterR) > 0.004f) {
+                    s->_meterL = (nextL < 0.003f) ? 0.0f : std::min(1.0f, nextL);
+                    s->_meterR = (nextR < 0.003f) ? 0.0f : std::min(1.0f, nextR);
+                    needsRedraw = true;
+                }
+
+                // 3. Pull Agent/CLI VocalSession note & render updates
+                uint64_t rev = s->_session->revision();
+                if (rev != s->_lastSeenRev) {
+                    s->_lastSeenRev = rev;
+                    std::lock_guard<std::mutex> lk(s->_session->mutex());
+                    const auto& proj = s->_session->project_locked();
+                    if (!proj.notes.empty()) {
+                        s->_notes.clear();
+                        s->_projectName = proj.name;
+                        if (!s->_dawConnected) s->_bpm = proj.bpm;
+                        for (const auto& n : proj.notes) {
+                            VocalNote vn;
+                            vn.raw = n;
+                            for (const auto& ph : n.phonemes) {
+                                vn.phonemes.push_back(ph.symbol);
+                                vn.phoneme_ratios.push_back(ph.duration_ratio);
+                            }
+                            vn.vibrato_depth = n.vibrato_depth;
+                            vn.pitch_offset = n.pitch_offset;
+                            s->_notes.push_back(std::move(vn));
+                        }
+                        const auto& st = s->_session->last_stats_locked();
+                        if (st.total_ms > 0.0) {
+                            char b[128];
+                            std::snprintf(b, sizeof(b), "ANE Rendered %.0f ms (Vocoder %.1f ms) · Agent :59990",
+                                          st.total_ms, st.ane_vocoder_ms);
+                            s->_statusBanner = b;
+                        }
+                        needsRedraw = true;
+                    }
+                }
+            }
+
+            if (needsRedraw) {
+                [s renderFrame];
             }
         }];
     }
@@ -669,6 +729,24 @@ constexpr int kMaxBeats = 380;
     // Singer avatar pill
     push_rect(12, 9, 28, 28, 0.20f, 0.45f, 0.78f, 1.0f);
     push_rect(14, 11, 24, 24, 0.12f, 0.22f, 0.38f, 1.0f);
+    // Stereo Output Peak VU Meter (L/R) beside ANE badge (visible when width >= 820)
+    if (W >= 820.0f) {
+        const float vuX = W - 332.0f;
+        const float vuW = 86.0f;
+        push_rect(vuX, 11, vuW, 24, 0.045f, 0.055f, 0.08f, 1.0f);
+        auto draw_meter_bar = [&](float yBar, float level) {
+            push_rect(vuX + 6.0f, yBar, vuW - 12.0f, 5.0f, 0.11f, 0.13f, 0.18f, 1.0f);
+            float fill = std::clamp(level, 0.0f, 1.0f) * (vuW - 12.0f);
+            if (fill > 0.5f) {
+                float r = (level > 0.85f) ? 0.96f : (level > 0.65f ? 0.96f : 0.22f);
+                float g = (level > 0.85f) ? 0.28f : (level > 0.65f ? 0.72f : 0.90f);
+                float b = (level > 0.85f) ? 0.28f : (level > 0.65f ? 0.20f : 0.62f);
+                push_rect(vuX + 6.0f, yBar, fill, 5.0f, r, g, b, 0.95f);
+            }
+        };
+        draw_meter_bar(16.0f, _meterL);
+        draw_meter_bar(24.0f, _meterR);
+    }
     // ANE M6 badge
     push_rect(W - 234, 10, 222, 26, 0.06f, 0.24f, 0.20f, 1.0f);
     push_rect(W - 224, 19, 8, 8, 0.22f, 0.94f, 0.64f, 1.0f);
@@ -826,6 +904,16 @@ constexpr int kMaxBeats = 380;
         push_seg(x0, y0, x1, y1, 2.4f, macroCol[li][0], macroCol[li][1], macroCol[li][2], 0.98f);
     }
 
+    // 6.5 Live DAW Transport Playhead Cursor (synced to Ableton Live ProcessContext::projectTimeMusic)
+    if (_dawConnected && (_dawPlaying || _dawBeat > 0.001)) {
+        float px = keyW + (static_cast<float>(_dawBeat) - _scrollX) * _pxPerBeat;
+        if (px >= keyW && px <= W) {
+            push_rect(px - 4.0f, gridTop, 8.0f, (H - footerH) - gridTop, 0.35f, 0.88f, 1.0f, 0.14f);
+            push_rect(px - 1.0f, gridTop, 2.0f, (H - footerH) - gridTop, 0.92f, 0.98f, 1.0f, 0.95f);
+            push_rect(px - 5.0f, gridTop, 10.0f, 6.0f, 0.26f, 0.92f, 0.72f, 1.0f);
+        }
+    }
+
     // 7. Footer Status Bar
     push_rect(0, H - footerH, W, footerH, 0.05f, 0.06f, 0.085f, 1.0f);
 
@@ -879,6 +967,7 @@ constexpr int kMaxBeats = 380;
         tl.font = (__bridge CFTypeRef)(bold ? [NSFont boldSystemFontOfSize:sz] : [NSFont systemFontOfSize:sz]);
         tl.foregroundColor = col.CGColor;
         tl.contentsScale = _metalLayer.contentsScale;
+        tl.truncationMode = kCATruncationEnd;
         tl.frame = f;
         [_metalLayer addSublayer:tl];
     };
@@ -886,8 +975,14 @@ constexpr int kMaxBeats = 380;
     // Header labels
     add_txt(@"CH", CGRectMake(17, 15, 22, 16), 11, [NSColor colorWithRed:0.55 green:0.86 blue:1.0 alpha:1.0], YES);
     add_txt(@"ku-seu", CGRectMake(48, 8, 86, 20), 15, [NSColor whiteColor], YES);
-    add_txt([NSString stringWithFormat:@"Chiaki v1.7 (EN/JA/ZH)  ·  %s  ·  %.0f BPM", _projectName.c_str(), _bpm],
-            CGRectMake(48, 26, 460, 15), 10, [NSColor colorWithWhite:0.68 alpha:1.0], NO);
+    NSString* dawSuffix = _dawConnected
+        ? (_dawPlaying ? @"  ·  DAW SYNC ▶" : @"  ·  DAW SYNC")
+        : @"";
+    add_txt([NSString stringWithFormat:@"Chiaki v1.7 (EN/JA/ZH)  ·  %@  ·  %.1f BPM%@",
+             [NSString stringWithUTF8String:_projectName.c_str()], _bpm, dawSuffix],
+            CGRectMake(48, 26, std::max(260.0f, W - 395.0f), 15), 10,
+            _dawPlaying ? [NSColor colorWithRed:0.45 green:0.95 blue:0.78 alpha:1.0]
+                        : [NSColor colorWithWhite:0.68 alpha:1.0], NO);
     add_txt(@"ANE M6 · 7.09 TFLOPS · 131x RT",
             CGRectMake(W - 210, 16, 194, 15), 10, [NSColor colorWithRed:0.32 green:0.96 blue:0.70 alpha:1.0], YES);
 
@@ -929,7 +1024,7 @@ constexpr int kMaxBeats = 380;
 
         if (!vn.raw.lyric.empty()) {
             add_txt([NSString stringWithUTF8String:vn.raw.lyric.c_str()],
-                    CGRectMake(x + 4, y + 2, std::max(36.0f, w), 14), 10.5, [NSColor whiteColor], YES);
+                    CGRectMake(x + 3, y + 2, std::max(18.0f, w - 4.0f), 14), 10.5, [NSColor whiteColor], YES);
         }
         // Compact phoneme readout right below the note when selected or wide enough
         if (i == _selectedNote || w >= 42.0f) {
@@ -1102,8 +1197,21 @@ tresult PLUGIN_API KuSeuMetalView::onSize(ViewRect* newSize) {
     if (newSize && ns_view_) {
         KuSeuVocalStudioView* view = (__bridge KuSeuVocalStudioView*)ns_view_;
         [view setFrame:NSMakeRect(0, 0, newSize->getWidth(), newSize->getHeight())];
+        [view syncMetalDrawableSize];
+        [view renderFrame];
     }
     return CPluginView::onSize(newSize);
+}
+
+tresult PLUGIN_API KuSeuMetalView::checkSizeConstraint(ViewRect* r) {
+    if (!r) return kInvalidArgument;
+    constexpr int32 kMinW = 760, kMinH = 460;
+    constexpr int32 kMaxW = 2400, kMaxH = 1500;
+    if (r->right - r->left < kMinW) r->right = r->left + kMinW;
+    if (r->bottom - r->top < kMinH) r->bottom = r->top + kMinH;
+    if (r->right - r->left > kMaxW) r->right = r->left + kMaxW;
+    if (r->bottom - r->top > kMaxH) r->bottom = r->top + kMaxH;
+    return kResultTrue;
 }
 
 bool KuSeuMetalView::save_screenshot(const char* png_path) {
