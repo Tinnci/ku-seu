@@ -126,6 +126,7 @@ constexpr int kMaxBeats = 380;
     NSTimer* _syncTimer;
 }
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl;
+- (void)syncMetalDrawableSize;
 - (void)renderFrame;
 @end
 
@@ -134,7 +135,6 @@ constexpr int kMaxBeats = 380;
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl {
     self = [super initWithFrame:frame];
     if (self) {
-        self.wantsLayer = YES;
         _controller = ctrl;
         _scrollX = 7.0f;
         _pxPerBeat = 58.0f;
@@ -199,8 +199,16 @@ constexpr int kMaxBeats = 380;
             _metalLayer.device = _device;
             _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             _metalLayer.framebufferOnly = YES;
-            _metalLayer.contentsScale = NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 2.0;
+            _metalLayer.opaque = YES;
+            _metalLayer.geometryFlipped = YES; // Match NSView isFlipped=YES so CATextLayer y=0 is at top!
+            CGFloat scale = NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 2.0;
+            _metalLayer.contentsScale = scale;
+            _metalLayer.frame = self.bounds;
+            _metalLayer.drawableSize = CGSizeMake(std::max<CGFloat>(1.0, frame.size.width * scale),
+                                                  std::max<CGFloat>(1.0, frame.size.height * scale));
+            // Layer-hosting order in AppKit: set layer FIRST, then wantsLayer = YES!
             self.layer = _metalLayer;
+            self.wantsLayer = YES;
 
             NSError* err = nil;
             id<MTLLibrary> lib = [_device newLibraryWithSource:kMetalShaderSrc options:nil error:&err];
@@ -265,16 +273,55 @@ constexpr int kMaxBeats = 380;
 }
 
 - (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+
+- (CALayer*)makeBackingLayer {
+    return _metalLayer ? _metalLayer : [CAMetalLayer layer];
+}
+
+- (void)updateLayer {
+    [self syncMetalDrawableSize];
+    [self renderFrame];
+}
+
+- (void)syncMetalDrawableSize {
+    if (!_metalLayer) return;
+    CGFloat scale = self.window ? self.window.backingScaleFactor
+                                : (NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 2.0);
+    _metalLayer.contentsScale = scale;
+    _metalLayer.frame = self.bounds;
+    _metalLayer.drawableSize = CGSizeMake(std::max<CGFloat>(1.0, self.bounds.size.width * scale),
+                                          std::max<CGFloat>(1.0, self.bounds.size.height * scale));
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window) {
+        [self syncMetalDrawableSize];
+        [self renderFrame];
+        __weak KuSeuVocalStudioView* weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            KuSeuVocalStudioView* s = weakSelf;
+            if (s) {
+                [s syncMetalDrawableSize];
+                [s renderFrame];
+            }
+        });
+    }
+}
+
+- (void)layout {
+    [super layout];
+    [self syncMetalDrawableSize];
+    [self renderFrame];
+}
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
-    if (_metalLayer) {
-        CGFloat scale = self.window ? self.window.backingScaleFactor : 2.0;
-        _metalLayer.contentsScale = scale;
-        _metalLayer.drawableSize = CGSizeMake(newSize.width * scale, newSize.height * scale);
-        [self renderFrame];
-    }
+    [self syncMetalDrawableSize];
+    [self renderFrame];
 }
 
 - (void)syncMacroToVst:(int)idx value:(float)v {
@@ -770,8 +817,20 @@ constexpr int kMaxBeats = 380;
     push_rect(0, H - footerH, W, footerH, 0.05f, 0.06f, 0.085f, 1.0f);
 
     // 8. Submit Metal Draw Call
+    [self syncMetalDrawableSize];
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
-    if (!drawable) return;
+    if (!drawable) {
+        std::fprintf(stderr, "[kuseu::ui] WARN: nextDrawable returned nil (bounds=%.0fx%.0f, drawable=%.0fx%.0f)\n",
+                     W, H, _metalLayer.drawableSize.width, _metalLayer.drawableSize.height);
+        return;
+    }
+    static bool s_logged_first = false;
+    if (!s_logged_first) {
+        s_logged_first = true;
+        std::fprintf(stderr, "[kuseu::ui] Metal frame OK: bounds=%.0fx%.0f drawable=%.0fx%.0f verts=%zu notes=%zu\n",
+                     W, H, _metalLayer.drawableSize.width, _metalLayer.drawableSize.height,
+                     verts.size(), _notes.size());
+    }
 
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = drawable.texture;
@@ -929,10 +988,13 @@ tresult PLUGIN_API KuSeuMetalView::attached(void* parent, FIDString type) {
     if (!parent || !isPlatformTypeSupported(type)) return kResultFalse;
 
     NSView* parentView = (__bridge NSView*)parent;
+    parentView.wantsLayer = YES;
     NSRect frame = NSMakeRect(0, 0, rect.getWidth(), rect.getHeight());
     KuSeuVocalStudioView* view = [[KuSeuVocalStudioView alloc] initWithFrame:frame controller:controller_];
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [parentView addSubview:view];
+    [view syncMetalDrawableSize];
+    [view renderFrame];
     ns_view_ = (__bridge_retained void*)view;
     return CPluginView::attached(parent, type);
 }
