@@ -17,6 +17,8 @@ struct NsfSourceConfig {
     float sine_amp = 0.1f;
     float noise_std = 0.003f;
     float voiced_threshold = 0.0f;
+    float max_f0_hz = 2490.0f; // Supports PC-NSF-HiFiGAN extended soprano range up to D#7 (2489 Hz)
+    bool mini_nsf = false;     // PC-NSF-HiFiGAN MiniNSF mode (anti-aliased harmonic cutoff)
     // Exact weights extracted from vocoder ONNX (generator.m_source.l_linear)
     std::vector<float> linear_weight; // size = harmonic_num + 1
     float linear_bias = 0.0f;
@@ -67,9 +69,12 @@ inline std::vector<float> synthesize_nsf_source(
         vvsinf(sin_buf.data(), phase_buf.data(), &cnt);
 
         for (int i = 0; i < n_samples; ++i) {
-            const bool voiced = f0_up[static_cast<size_t>(i)] > cfg.voiced_threshold;
+            const float f0_i = std::min(f0_up[static_cast<size_t>(i)], cfg.max_f0_hz);
+            const bool voiced = f0_i > cfg.voiced_threshold;
+            // Anti-aliasing guard for MiniNSF / PC-NSF-HiFiGAN high soprano notes (up to D#7)
+            const bool below_nyquist = (!cfg.mini_nsf) || (f0_i * mult < cfg.sample_rate * 0.48f);
             const float n_amp = voiced ? cfg.noise_std : unvoiced_std;
-            const float s_val = (voiced ? (sin_buf[static_cast<size_t>(i)] * cfg.sine_amp) : 0.0f)
+            const float s_val = ((voiced && below_nyquist) ? (sin_buf[static_cast<size_t>(i)] * cfg.sine_amp) : 0.0f)
                               + norm(rng) * n_amp;
             out[static_cast<size_t>(i)] += s_val * w_h;
         }
@@ -79,6 +84,25 @@ inline std::vector<float> synthesize_nsf_source(
     int cnt = n_samples;
     vvtanhf(out.data(), out.data(), &cnt);
     return out;
+}
+
+// Formant-preserving mel-frequency warping (PC-NSF-HiFiGAN style):
+// Shifts vocal tract formants by `semitones` without changing F0 pitch.
+inline void warp_mel_formants(float* mel_rm, int num_frames, int n_mels, float semitones) {
+    if (!mel_rm || num_frames <= 0 || n_mels <= 1 || std::fabs(semitones) < 1e-3f) return;
+    const float scale = std::pow(2.0f, -semitones / 12.0f);
+    std::vector<float> tmp(static_cast<size_t>(n_mels));
+    for (int f = 0; f < num_frames; ++f) {
+        float* row = mel_rm + static_cast<size_t>(f) * n_mels;
+        for (int m = 0; m < n_mels; ++m) {
+            const float src = std::clamp(static_cast<float>(m) * scale, 0.0f, static_cast<float>(n_mels - 1));
+            const int i0 = static_cast<int>(src);
+            const int i1 = std::min(n_mels - 1, i0 + 1);
+            const float frac = src - static_cast<float>(i0);
+            tmp[static_cast<size_t>(m)] = row[i0] + frac * (row[i1] - row[i0]);
+        }
+        std::copy(tmp.begin(), tmp.end(), row);
+    }
 }
 
 } // namespace kuseu::dsp

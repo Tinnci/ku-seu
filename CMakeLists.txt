@@ -95,6 +95,8 @@ add_library(kuseu_ds STATIC
   src/diffsinger/src/ane_acoustic.cpp
   src/diffsinger/src/ustx.cpp
   src/diffsinger/src/full_engine.cpp
+  src/diffsinger/src/hifisampler.cpp
+  src/diffsinger/src/vocal_import.cpp
 )
 target_include_directories(kuseu_ds PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/diffsinger/include

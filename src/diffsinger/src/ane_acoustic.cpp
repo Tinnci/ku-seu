@@ -174,18 +174,26 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     int steps,
     float depth,
     uint32_t seed,
-    DiffusionStats* out_stats) {
+    DiffusionStats* out_stats,
+    OdeSolver solver) {
     if (!kernel_ || !cond_cf || num_frames <= 0 || steps <= 0) return {};
 
     const float t_start = std::clamp(1.0f - depth, 0.0f, 1.0f);
     const float t_span = 1.0f - t_start;
     const float dt = t_span / static_cast<float>(steps);
 
-    // Precompute time embeddings for all steps once (~0.6 ms total for 20 steps!)
+    // Precompute time embeddings for all steps (and half-steps when using Midpoint RK2 ODE)
     std::vector<std::vector<float>> t_embs(static_cast<size_t>(steps), std::vector<float>(768, 0.0f));
+    std::vector<std::vector<float>> t_mid_embs;
+    if (solver == OdeSolver::Midpoint) {
+        t_mid_embs.assign(static_cast<size_t>(steps), std::vector<float>(768, 0.0f));
+    }
     for (int s = 0; s < steps; ++s) {
         const float t_cur = t_start + static_cast<float>(s) * dt;
         compute_time_embed(t_cur, t_embs[static_cast<size_t>(s)].data());
+        if (solver == OdeSolver::Midpoint) {
+            compute_time_embed(t_cur + 0.5f * dt, t_mid_embs[static_cast<size_t>(s)].data());
+        }
     }
 
     const int stride = std::max(1, frames_ - overlap_frames_);
@@ -194,6 +202,7 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
 
     std::vector<float> full_mel(static_cast<size_t>(num_frames) * 128, 0.0f);
     std::vector<float> x_chunk(static_cast<size_t>(128) * frames_, 0.0f);
+    std::vector<float> x_mid(static_cast<size_t>(128) * frames_, 0.0f);
     std::vector<float> vel_chunk(static_cast<size_t>(128) * frames_, 0.0f);
     std::vector<float> cond_base(static_cast<size_t>(768) * frames_, 0.0f);
     std::vector<float> cond_step(static_cast<size_t>(768) * frames_, 0.0f);
@@ -235,19 +244,29 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
             for (float& v : x_chunk) v = norm(rng);
         }
 
-        // 20-step Apple M6 ANE Euler diffusion loop
-        for (int s = 0; s < steps; ++s) {
-            const float* te = t_embs[static_cast<size_t>(s)].data();
+        // Apple M6 ANE Rectified Flow ODE loop (1st-order Euler or 2nd-order Midpoint RK2)
+        auto eval_vel = [&](const float* x_in, const float* te) -> bool {
             for (int c = 0; c < 768; ++c) {
                 const float add_v = te[c];
                 const float* src_row = cond_base.data() + static_cast<size_t>(c) * frames_;
                 float* dst_row = cond_step.data() + static_cast<size_t>(c) * frames_;
                 for (int f = 0; f < frames_; ++f) dst_row[f] = src_row[f] + add_v;
             }
-            kernel_->write_input(0, x_chunk.data(), x_bytes);
+            kernel_->write_input(0, x_in, x_bytes);
             kernel_->write_input(1, cond_step.data(), c_bytes);
-            if (!kernel_->eval()) return {};
+            if (!kernel_->eval()) return false;
             kernel_->read_output(0, vel_chunk.data(), x_bytes);
+            return true;
+        };
+
+        for (int s = 0; s < steps; ++s) {
+            if (!eval_vel(x_chunk.data(), t_embs[static_cast<size_t>(s)].data())) return {};
+            if (solver == OdeSolver::Midpoint) {
+                for (size_t i = 0; i < x_chunk.size(); ++i) {
+                    x_mid[i] = x_chunk[i] + 0.5f * dt * vel_chunk[i];
+                }
+                if (!eval_vel(x_mid.data(), t_mid_embs[static_cast<size_t>(s)].data())) return {};
+            }
             for (size_t i = 0; i < x_chunk.size(); ++i) {
                 x_chunk[i] += dt * vel_chunk[i];
             }
@@ -271,11 +290,13 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     const double total_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t0).count();
     if (out_stats) {
+        const int evals_per_step = (solver == OdeSolver::Midpoint) ? 2 : 1;
         out_stats->total_ms = total_ms;
-        out_stats->per_step_ms = total_ms / static_cast<double>(std::max(1, steps * chunks));
+        out_stats->per_step_ms = total_ms / static_cast<double>(std::max(1, steps * evals_per_step * chunks));
         out_stats->steps = steps;
         out_stats->frames = num_frames;
         out_stats->chunks = chunks;
+        out_stats->solver = solver;
     }
     return full_mel;
 }

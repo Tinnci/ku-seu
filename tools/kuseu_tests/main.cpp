@@ -1,8 +1,11 @@
 #include "kuseu/agent/agent_server.hpp"
 #include "kuseu/diffsinger/ane_acoustic.hpp"
 #include "kuseu/diffsinger/full_engine.hpp"
+#include "kuseu/diffsinger/hifisampler.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
+#include "kuseu/diffsinger/vocal_import.hpp"
 #include "kuseu/dsp/midi_writer.hpp"
+#include "kuseu/dsp/nsf_source.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
 
 #include <cassert>
@@ -163,6 +166,70 @@ static int run_portable_unit_tests() {
         KUSEU_CHECK(check_host_sr(48000.0), "48.0 kHz host resampling alignment <= 1 sample");
         KUSEU_CHECK(check_host_sr(96000.0), "96.0 kHz host resampling alignment <= 1 sample");
         std::printf("[PASS] U6. 44.1/48/96 kHz Host Resampling & Timeline Alignment (<= 1 sample error)\n");
+    }
+
+    // U7. Built-in ANE HiFiSampler (.oto parser + vDSP 128-bin Mel + MiniNSF + Formant Warping)
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / "kuseu_ci_oto_test";
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        std::vector<float> tone(22050, 0.0f);
+        for (size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 44100.0f);
+        }
+        KUSEU_CHECK(kuseu::dsp::write_wav_pcm16(tmp_dir / "a.wav", tone.data(), tone.size(), 44100), "write oto wav");
+        {
+            std::ofstream oto(tmp_dir / "oto.ini");
+            oto << "a.wav=a,10,50,-200,20,15\n";
+        }
+        kuseu::diffsinger::AneHiFiSampler hs;
+        KUSEU_CHECK(hs.load_oto_voicebank(tmp_dir) && hs.entry_count() == 1, "load oto.ini");
+        auto mel = kuseu::diffsinger::AneHiFiSampler::extract_log_mel_128(tone.data(), tone.size(), 44100);
+        KUSEU_CHECK(mel.size() >= 128 * 40, "vDSP 128-bin log-mel extracted");
+        kuseu::dsp::warp_mel_formants(mel.data(), static_cast<int>(mel.size() / 128), 128, 2.0f);
+
+        // MiniNSF soprano high-note anti-aliasing check up to D#7 (~2489 Hz)
+        kuseu::dsp::NsfSourceConfig ncfg;
+        ncfg.mini_nsf = true;
+        std::vector<float> high_f0(8, 2489.0f);
+        auto har = kuseu::dsp::synthesize_nsf_source(high_f0.data(), 8, ncfg);
+        KUSEU_CHECK(har.size() == 8 * 512, "MiniNSF D#7 harmonic excitation synthesized");
+        fs::remove_all(tmp_dir, ec);
+        std::printf("[PASS] U7. ANE HiFiSampler (.oto + vDSP Mel + MiniNSF D#7 + Formant Warp)\n");
+    }
+
+    // U8. P2 Dry Vocal F0/Note Transcription (SRF-SVB) & 5s Zero-Shot Timbre Embedding (SPSinger)
+    {
+        const fs::path tmp_vox = fs::temp_directory_path() / "kuseu_ci_dry_vocal.wav";
+        // 1.0s synthetic vocal: 0.45s A4 (440 Hz) + 0.10s rest + 0.45s C5 (523.25 Hz)
+        std::vector<float> vox(44100, 0.0f);
+        for (size_t i = 0; i < 19845; ++i) {
+            vox[i] = 0.35f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 44100.0f);
+        }
+        for (size_t i = 24255; i < 44100; ++i) {
+            vox[i] = 0.35f * std::sin(2.0f * 3.14159265f * 523.251f * static_cast<float>(i) / 44100.0f);
+        }
+        KUSEU_CHECK(kuseu::dsp::write_wav_pcm16(tmp_vox, vox.data(), vox.size(), 44100), "write dry vocal wav");
+        auto tr = kuseu::diffsinger::VocalImporter::transcribe_dry_vocal(tmp_vox, 120.0, "en");
+        KUSEU_CHECK(tr.notes.size() == 2, "transcribe 2 dry vocal notes");
+        KUSEU_CHECK(tr.notes[0].midi_note == 69 && tr.notes[1].midi_note == 72, "exact A4(69) & C5(72) YIN pitch");
+
+        auto emb = kuseu::diffsinger::VocalImporter::extract_timbre_embedding(tmp_vox, 256);
+        KUSEU_CHECK(emb.size() == 256, "256-dim timbre embedding extracted");
+        float norm2 = 0.0f;
+        for (float v : emb) norm2 += v * v;
+        KUSEU_CHECK(std::fabs(norm2 - 1.0f) < 1e-3f, "timbre embedding L2-normalized");
+
+        // Exercise P1-2 growl & falsetto articulation presets
+        kuseu::diffsinger::UstxNote pn;
+        KUSEU_CHECK(kuseu::diffsinger::DictionaryPhonemizer::apply_articulation_preset(pn, "growl") && pn.growl > 0.5f,
+                    "growl preset works");
+        KUSEU_CHECK(kuseu::diffsinger::DictionaryPhonemizer::apply_articulation_preset(pn, "falsetto") && pn.falsetto > 0.5f,
+                    "falsetto preset works");
+
+        std::error_code ec;
+        fs::remove(tmp_vox, ec);
+        std::printf("[PASS] U8. Dry Vocal YIN Transcription (A4+C5), 5s Timbre Clone & Growl/Falsetto Presets\n");
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");

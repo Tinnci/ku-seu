@@ -66,7 +66,8 @@ std::string midi_name(int midi) {
 }
 
 enum class ToolMode { Select = 0, PitchDraw = 1, LyricEdit = 2 };
-enum class ExprLane { Tension = 0, Breathiness = 1, Dynamics = 2, Gender = 3 };
+enum class ExprLane { Tension = 0, Breathiness = 1, Dynamics = 2, Gender = 3, Growl = 4, Falsetto = 5, Voicing = 6 };
+constexpr int kNumExprLanes = 7;
 
 struct VocalNote {
     kuseu::diffsinger::UstxNote raw;
@@ -81,7 +82,7 @@ constexpr int kMaxBeats = 380;
 
 struct StudioSnapshot {
     std::vector<VocalNote> notes;
-    std::vector<float> exprCurves[4];
+    std::vector<float> exprCurves[kNumExprLanes];
 };
 
 } // namespace
@@ -113,8 +114,9 @@ struct StudioSnapshot {
     int _draggingPhonemeSep; // -1 none, >=0 separator index between phoneme[sep] and phoneme[sep+1]
     int _draggingMacro; // -1 none, 0..3 macros
 
-    // 4 paintable expression lanes (0..1 per quarter-beat)
-    std::vector<float> _exprCurves[4];
+    // 7 paintable expression lanes (Tension, Breathiness, Dynamics, Gender, Growl, Falsetto, Voicing)
+    std::vector<float> _exprCurves[kNumExprLanes];
+    int _renderQuality; // 0=LQ (6-step RF), 1=MQ (8-step Midpoint), 2=HQ (20-step)
 
     // Vocal macro parameters (synced with VST3 controller)
     float _macros[4]; // 0:Tension, 1:Breathiness, 2:Expression, 3:PitchShift(norm)
@@ -195,16 +197,20 @@ struct StudioSnapshot {
         _macros[1] = 0.28f; // Breathiness
         _macros[2] = 0.88f; // Expression
         _macros[3] = 0.50f; // Pitch Shift (0 st)
+        _renderQuality = 2; // HQ for manual render; Auto-Render always uses LQ (6-step Rectified Flow!)
 
         const size_t nPts = kMaxBeats * kExprResolution;
-        for (int l = 0; l < 4; ++l) {
+        for (int l = 0; l < kNumExprLanes; ++l) {
             _exprCurves[l].resize(nPts);
             for (size_t i = 0; i < nPts; ++i) {
                 float b = static_cast<float>(i) / kExprResolution;
-                if (l == 0) _exprCurves[l][i] = 0.55f + 0.14f * std::sin(b * 0.45f);      // Tension
-                if (l == 1) _exprCurves[l][i] = 0.25f + 0.10f * std::cos(b * 0.35f);      // Breathiness
+                if (l == 0) _exprCurves[l][i] = 0.55f + 0.14f * std::sin(b * 0.45f);       // Tension
+                if (l == 1) _exprCurves[l][i] = 0.25f + 0.10f * std::cos(b * 0.35f);       // Breathiness
                 if (l == 2) _exprCurves[l][i] = 0.72f + 0.16f * std::sin(b * 0.28f + 0.5f);// Dynamics
                 if (l == 3) _exprCurves[l][i] = 0.50f;                                     // Gender
+                if (l == 4) _exprCurves[l][i] = 0.10f;                                     // Growl (HG)
+                if (l == 5) _exprCurves[l][i] = 0.12f;                                     // Falsetto
+                if (l == 6) _exprCurves[l][i] = 0.92f;                                     // Voicing (Hv)
             }
         }
 
@@ -532,7 +538,7 @@ struct StudioSnapshot {
 - (void)pushUndoSnapshot {
     StudioSnapshot snap;
     snap.notes = _notes;
-    for (int l = 0; l < 4; ++l) snap.exprCurves[l] = _exprCurves[l];
+    for (int l = 0; l < kNumExprLanes; ++l) snap.exprCurves[l] = _exprCurves[l];
     _undoStack.push_back(std::move(snap));
     if (_undoStack.size() > 64) _undoStack.erase(_undoStack.begin());
     _redoStack.clear();
@@ -543,12 +549,12 @@ struct StudioSnapshot {
     if (_undoStack.empty()) return;
     StudioSnapshot cur;
     cur.notes = _notes;
-    for (int l = 0; l < 4; ++l) cur.exprCurves[l] = _exprCurves[l];
+    for (int l = 0; l < kNumExprLanes; ++l) cur.exprCurves[l] = _exprCurves[l];
     _redoStack.push_back(std::move(cur));
     StudioSnapshot prev = std::move(_undoStack.back());
     _undoStack.pop_back();
     _notes = std::move(prev.notes);
-    for (int l = 0; l < 4; ++l) _exprCurves[l] = std::move(prev.exprCurves[l]);
+    for (int l = 0; l < kNumExprLanes; ++l) _exprCurves[l] = std::move(prev.exprCurves[l]);
     _statusBanner = "Undo applied";
     [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
     [self renderFrame];
@@ -558,18 +564,18 @@ struct StudioSnapshot {
     if (_redoStack.empty()) return;
     StudioSnapshot cur;
     cur.notes = _notes;
-    for (int l = 0; l < 4; ++l) cur.exprCurves[l] = _exprCurves[l];
+    for (int l = 0; l < kNumExprLanes; ++l) cur.exprCurves[l] = _exprCurves[l];
     _undoStack.push_back(std::move(cur));
     StudioSnapshot next = std::move(_redoStack.back());
     _redoStack.pop_back();
     _notes = std::move(next.notes);
-    for (int l = 0; l < 4; ++l) _exprCurves[l] = std::move(next.exprCurves[l]);
+    for (int l = 0; l < kNumExprLanes; ++l) _exprCurves[l] = std::move(next.exprCurves[l]);
     _statusBanner = "Redo applied";
     [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
     [self renderFrame];
 }
 
-// Debounced 300ms local phrase auto-render on Apple M6 ANE (edit -> hear automatically)
+// Debounced 300ms local phrase auto-render on Apple M6 ANE (LQ 6-step Rectified Flow ~7.8ms!)
 - (void)scheduleAutoRenderAroundNote:(int)noteIdx {
     if (!_session) return;
     const uint64_t gen = ++_autoRenderGen;
@@ -588,7 +594,7 @@ struct StudioSnapshot {
                 sess->handle_http_request(
                     "POST", "/v1/render",
                     "{\"start_note\":" + std::to_string(startNote) +
-                    ",\"count\":" + std::to_string(count) + ",\"steps\":16}");
+                    ",\"count\":" + std::to_string(count) + ",\"quality\":\"lq\",\"solver\":\"euler\"}");
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 KuSeuVocalStudioView* s2 = weakSelf;
@@ -848,7 +854,12 @@ struct StudioSnapshot {
         if (pt.x >= 82 && pt.x < 156) { _tool = ToolMode::PitchDraw; [self renderFrame]; return; }
         if (pt.x >= 160 && pt.x < 232){ _tool = ToolMode::LyricEdit; [self renderFrame]; return; }
 
-        // Follow Playhead & Zoom (- / +) pills on right of subBar
+        // Quality toggle (LQ/MQ/HQ), Follow Playhead & Zoom (- / +) pills on right of subBar
+        if (pt.x >= W - 182.0f && pt.x < W - 138.0f) {
+            _renderQuality = (_renderQuality + 1) % 3;
+            [self renderFrame];
+            return;
+        }
         if (pt.x >= W - 134.0f && pt.x < W - 76.0f) {
             _followPlayhead = !_followPlayhead;
             [self renderFrame];
@@ -917,16 +928,20 @@ struct StudioSnapshot {
                 [self showPhonemePopoverForNote:_selectedNote phonemeIdx:0 atPoint:pt];
                 return;
             }
-            // One-click [Render ANE] button
+            // One-click [Render ANE] button (uses selected LQ/MQ/HQ profile)
             if (pt.x >= W - 110.0f && pt.x < W - 12.0f) {
+                static const char* kQStr[3] = {"lq", "mq", "hq"};
+                const char* qstr = kQStr[_renderQuality % 3];
                 _autoRendering = true;
-                _statusBanner = "Rendering phrase on Apple M6 ANE...";
+                _statusBanner = std::string("Rendering phrase on Apple M6 ANE [") + qstr + "]...";
                 [self renderFrame];
                 auto sess = _session;
                 __weak KuSeuVocalStudioView* weakSelf = self;
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     if (sess) {
-                        sess->handle_http_request("POST", "/v1/render", "{\"start_note\":0,\"count\":12,\"steps\":20}");
+                        sess->handle_http_request(
+                            "POST", "/v1/render",
+                            std::string("{\"start_note\":0,\"count\":12,\"quality\":\"") + qstr + "\"}");
                     }
                     dispatch_async(dispatch_get_main_queue(), ^{
                         KuSeuVocalStudioView* s = weakSelf;
@@ -1147,22 +1162,27 @@ struct StudioSnapshot {
                   active ? 0.18f : 0.12f, active ? 0.48f : 0.14f, active ? 0.76f : 0.19f, 1.0f);
     }
 
-    // 4 Vocal Macro Sliders (Tension, Breath, Expr, Pitch)
-    const float macroCol[4][3] = {
+    // 7 Vocal Expression Colors (Tension, Breath, Dynamics, Gender, Growl, Falsetto, Voicing)
+    const float macroCol[kNumExprLanes][3] = {
         {0.96f, 0.62f, 0.20f}, // Tension (amber)
         {0.32f, 0.78f, 0.96f}, // Breath (sky)
-        {0.24f, 0.86f, 0.58f}, // Expression (emerald)
-        {0.72f, 0.50f, 0.96f}, // Pitch Shift (violet)
+        {0.24f, 0.86f, 0.58f}, // Expression/Dynamics (emerald)
+        {0.72f, 0.50f, 0.96f}, // Pitch/Gender (violet)
+        {0.96f, 0.34f, 0.36f}, // Growl (crimson)
+        {0.94f, 0.58f, 0.88f}, // Falsetto (rose)
+        {0.58f, 0.92f, 0.42f}, // Voicing (lime)
     };
     float mx0 = 246.0f;
-    float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
+    float mw = std::min(106.0f, (W - mx0 - 196.0f) / 4.0f - 8.0f);
     for (int i = 0; i < 4; ++i) {
         float x = mx0 + i * (mw + 8.0f);
         push_rect(x, headerH + 6, mw, 22, 0.11f, 0.13f, 0.18f, 1.0f);
         push_rect(x, headerH + 22, mw * _macros[i], 6, macroCol[i][0], macroCol[i][1], macroCol[i][2], 0.95f);
     }
 
-    // Follow Playhead + Zoom (- / +) pills on right of Sub-Bar
+    // Quality (LQ/MQ/HQ) + Follow Playhead + Zoom (- / +) pills on right of Sub-Bar
+    push_rect(W - 182.0f, headerH + 6, 44.0f, 22.0f,
+              _renderQuality == 2 ? 0.10f : 0.22f, _renderQuality == 2 ? 0.32f : 0.20f, _renderQuality == 2 ? 0.24f : 0.10f, 1.0f);
     push_rect(W - 134.0f, headerH + 6, 56.0f, 22.0f,
               _followPlayhead ? 0.10f : 0.12f, _followPlayhead ? 0.36f : 0.14f, _followPlayhead ? 0.40f : 0.19f, 1.0f);
     push_rect(W - 72.0f, headerH + 6, 26.0f, 22.0f, 0.12f, 0.14f, 0.19f, 1.0f);
@@ -1427,7 +1447,11 @@ struct StudioSnapshot {
                 CGRectMake(x + 6, headerH + 8, mw - 10, 14), 10, [NSColor colorWithWhite:0.90 alpha:1.0], YES);
     }
 
-    // Follow & Zoom labels
+    // Quality (LQ/MQ/HQ), Follow & Zoom labels
+    NSArray<NSString*>* qLabels = @[@"LQ", @"MQ", @"HQ"];
+    add_txt(qLabels[_renderQuality % 3], CGRectMake(W - 170.0f, headerH + 10, 26, 14), 10,
+            _renderQuality == 2 ? [NSColor colorWithRed:0.36 green:0.96 blue:0.72 alpha:1.0]
+                                : [NSColor colorWithRed:1.0 green:0.84 blue:0.38 alpha:1.0], YES);
     add_txt(@"Follow", CGRectMake(W - 124.0f, headerH + 10, 44, 14), 10,
             _followPlayhead ? [NSColor colorWithRed:0.42 green:0.96 blue:0.90 alpha:1.0]
                             : [NSColor colorWithWhite:0.65 alpha:1.0], YES);

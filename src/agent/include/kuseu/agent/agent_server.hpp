@@ -1,7 +1,9 @@
 #pragma once
 
 #include "kuseu/diffsinger/full_engine.hpp"
+#include "kuseu/diffsinger/hifisampler.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
+#include "kuseu/diffsinger/vocal_import.hpp"
 #include "kuseu/dsp/phrase_buffer.hpp"
 
 #include <atomic>
@@ -61,6 +63,7 @@ public:
 private:
     std::mutex mu_;
     diffsinger::FullDiffSingerEngine engine_;
+    diffsinger::AneHiFiSampler hifisampler_;
     diffsinger::UstxProject project_;
     diffsinger::GlobalSynthParams synth_params_{};
     diffsinger::FullSynthStats last_stats_{};

@@ -428,11 +428,109 @@ std::string VocalSession::handle_http_request(const std::string& method,
         return std::string("{\"ok\":true,\"saved\":\"") + json_escape(upath) + "\"}";
     }
 
+    if (method == "GET" && route == "/v1/voice_colors") {
+        auto cols = engine_.voice_colors();
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"voice_colors\":[";
+        for (size_t i = 0; i < cols.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "\"" << json_escape(cols[i]) << "\"";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    if (method == "POST" && route == "/v1/hifisampler/load") {
+        std::string dir = json_get_string(body, "path");
+        if (dir.empty()) return "{\"ok\":false,\"error\":\"missing path\"}";
+        if (!hifisampler_.load_oto_voicebank(dir)) {
+            return "{\"ok\":false,\"error\":\"failed to load oto.ini voicebank\"}";
+        }
+        return "{\"ok\":true,\"entries\":" + std::to_string(hifisampler_.entry_count()) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/hifisampler/render") {
+        if (!hifisampler_.is_loaded() || project_.notes.empty()) {
+            return "{\"ok\":false,\"error\":\"hifisampler or notes not loaded\"}";
+        }
+        dsp::TempoMap tmap(project_.bpm);
+        auto ph = hifisampler_.render_notes(project_.notes, tmap, engine_.ane_vocoder());
+        if (!ph) return "{\"ok\":false,\"error\":\"hifisampler render failed\"}";
+        timeline_.publish({ph});
+        return "{\"ok\":true,\"samples\":" + std::to_string(ph->mono_pcm.size()) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/vocal/import") {
+        std::string wpath = json_get_string(body, "path");
+        if (wpath.empty()) return "{\"ok\":false,\"error\":\"missing path\"}";
+        auto res = diffsinger::VocalImporter::transcribe_dry_vocal(wpath, project_.bpm, project_.default_lang);
+        if (res.notes.empty()) {
+            return "{\"ok\":false,\"error\":\"no voiced notes detected in wav\"}";
+        }
+        project_.notes = std::move(res.notes);
+        engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        revision_.fetch_add(1, std::memory_order_release);
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"notes\":" << project_.notes.size()
+           << ",\"voiced_frames\":" << res.voiced_frames
+           << ",\"duration_sec\":" << res.duration_sec << "}";
+        return ss.str();
+    }
+
+    if (method == "POST" && route == "/v1/vocal/clone") {
+        std::string wpath = json_get_string(body, "path");
+        std::string name = json_get_string(body, "name", "cloned");
+        if (wpath.empty()) return "{\"ok\":false,\"error\":\"missing path\"}";
+        auto emb = diffsinger::VocalImporter::extract_timbre_embedding(wpath, 256);
+        if (emb.empty()) return "{\"ok\":false,\"error\":\"failed to extract timbre embedding\"}";
+        engine_.set_custom_speaker_embed(name, std::move(emb));
+        return "{\"ok\":true,\"voice_color\":\"" + json_escape(name) + "\",\"dim\":256}";
+    }
+
     if (method == "POST" && route == "/v1/render") {
         int start_note = std::max(0, json_get_int(body, "start_note", 0));
         int count = json_get_int(body, "count", static_cast<int>(project_.notes.size()));
-        int steps = json_get_int(body, "steps", synth_params_.diffusion_steps);
+        std::string quality_str = json_get_string(body, "quality", "");
+        std::string solver_str = json_get_string(body, "solver", "");
+        int steps = json_get_int(body, "steps", 0);
         std::string wav_out = json_get_string(body, "wav_out");
+
+        if (quality_str == "lq") {
+            synth_params_.quality = diffsinger::RenderQuality::LQ;
+            synth_params_.solver = diffsinger::OdeSolver::Euler;
+            if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
+        } else if (quality_str == "mq") {
+            synth_params_.quality = diffsinger::RenderQuality::MQ;
+            synth_params_.solver = diffsinger::OdeSolver::Midpoint;
+            if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
+        } else if (quality_str == "hq") {
+            synth_params_.quality = diffsinger::RenderQuality::HQ;
+            synth_params_.solver = diffsinger::OdeSolver::Euler;
+            if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
+        }
+        if (solver_str == "midpoint") synth_params_.solver = diffsinger::OdeSolver::Midpoint;
+        else if (solver_str == "euler") synth_params_.solver = diffsinger::OdeSolver::Euler;
+        if (steps <= 0) steps = synth_params_.diffusion_steps;
+
+        std::string vc_a = json_get_string(body, "voice_color_a", "");
+        std::string vc_b = json_get_string(body, "voice_color_b", "");
+        if (!vc_a.empty()) synth_params_.voice_color_a = vc_a;
+        if (!vc_b.empty()) synth_params_.voice_color_b = vc_b;
+        if (body.find("\"voice_color_mix\"") != std::string::npos) {
+            synth_params_.voice_color_mix = static_cast<float>(json_get_double(body, "voice_color_mix", 0.0));
+        }
+        if (body.find("\"growl\"") != std::string::npos) {
+            synth_params_.growl_offset = static_cast<float>(json_get_double(body, "growl", 0.0));
+        }
+        if (body.find("\"falsetto\"") != std::string::npos) {
+            synth_params_.falsetto_offset = static_cast<float>(json_get_double(body, "falsetto", 0.0));
+        }
+        if (body.find("\"voicing\"") != std::string::npos) {
+            synth_params_.voicing_scale = static_cast<float>(json_get_double(body, "voicing", 1.0));
+        }
+        if (body.find("\"formant_shift\"") != std::string::npos) {
+            synth_params_.formant_shift_semitones = static_cast<float>(json_get_double(body, "formant_shift", 0.0));
+        }
 
         if (project_.notes.empty() || static_cast<size_t>(start_note) >= project_.notes.size()) {
             return "{\"ok\":false,\"error\":\"no notes in range\"}";

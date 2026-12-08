@@ -42,16 +42,32 @@ bool FullDiffSingerEngine::load(const std::filesystem::path& voicebank_dir,
         return false;
     }
 
-    const auto emb_path = voicebank_dir / "embeds/chiaki.emb";
-    if (fs::exists(emb_path)) {
-        std::ifstream in(emb_path, std::ios::binary | std::ios::ate);
-        const auto sz = in.tellg();
-        spk_embed_.resize(static_cast<size_t>(sz) / sizeof(float));
-        in.seekg(0, std::ios::beg);
-        in.read(reinterpret_cast<char*>(spk_embed_.data()),
-                static_cast<std::streamsize>(spk_embed_.size() * sizeof(float)));
+    // Auto-discover all speaker / Voice Color embeddings (*.emb) in voicebank/embeds/
+    voice_color_embeds_.clear();
+    const auto embeds_dir = voicebank_dir / "embeds";
+    if (fs::exists(embeds_dir) && fs::is_directory(embeds_dir)) {
+        for (const auto& entry : fs::directory_iterator(embeds_dir)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".emb") continue;
+            std::ifstream in(entry.path(), std::ios::binary | std::ios::ate);
+            if (!in) continue;
+            const auto sz = in.tellg();
+            if (sz <= 0) continue;
+            std::vector<float> emb(static_cast<size_t>(sz) / sizeof(float));
+            in.seekg(0, std::ios::beg);
+            in.read(reinterpret_cast<char*>(emb.data()),
+                    static_cast<std::streamsize>(emb.size() * sizeof(float)));
+            voice_color_embeds_[entry.path().stem().string()] = std::move(emb);
+        }
+    }
+    if (auto it = voice_color_embeds_.find("chiaki"); it != voice_color_embeds_.end()) {
+        spk_embed_ = it->second;
+    } else if (!voice_color_embeds_.empty()) {
+        spk_embed_ = voice_color_embeds_.begin()->second;
     } else {
         spk_embed_.assign(static_cast<size_t>(vb_.hidden_size), 0.0f);
+    }
+    if (!voice_color_embeds_.count("default")) {
+        voice_color_embeds_["default"] = spk_embed_;
     }
 
     // Resolve ANE acoustic directory (auto-discover sibling chiaki_acoustic_t256 if omitted)
@@ -116,6 +132,23 @@ bool FullDiffSingerEngine::is_loaded() const noexcept {
 #else
     return ane_vocoder_.is_loaded();
 #endif
+}
+
+std::vector<std::string> FullDiffSingerEngine::voice_colors() const {
+    std::vector<std::string> names;
+    names.reserve(voice_color_embeds_.size());
+    for (const auto& [k, _] : voice_color_embeds_) names.push_back(k);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+void FullDiffSingerEngine::set_custom_speaker_embed(const std::string& name, std::vector<float> emb) {
+    if (emb.empty()) return;
+    if (emb.size() != spk_embed_.size() && !spk_embed_.empty()) {
+        emb.resize(spk_embed_.size(), 0.0f);
+    }
+    voice_color_embeds_[name] = emb;
+    spk_embed_ = std::move(emb);
 }
 
 std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_notes(
@@ -218,23 +251,35 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             durs.push_back(pf);
 
             const bool is_sp = (sym == "SP" || sym == "AP");
-            const float t_val = std::clamp(note.tension + params.tension_offset, -1.0f, 1.0f);
-            const float b_val = std::clamp(note.breathiness + params.breathiness_offset, -1.0f, 1.0f);
-            const float g_val = std::clamp(note.gender + params.gender_offset, -1.0f, 1.0f);
+            const float growl_v = std::clamp(note.growl + params.growl_offset, 0.0f, 1.0f);
+            const float fals_v = std::clamp(note.falsetto + params.falsetto_offset, 0.0f, 1.0f);
+            const float voic_v = std::clamp(note.voicing * params.voicing_scale, 0.0f, 1.0f);
+            const float fmt_v = std::clamp(note.formant_shift + params.formant_shift_semitones, -12.0f, 12.0f);
+
+            // Map Growl (HG), Falsetto, Voicing (Hv) & Formant Shift into acoustic conditioning:
+            // - Growl boosts glottal tension + injects 28 Hz subharmonic pitch roughness on vowels
+            // - Falsetto lifts breathiness, softens tension, and brightens gender/formant
+            // - Voicing < 0.25 transitions vowel into whispered/unvoiced excitation
+            const float t_val = std::clamp(note.tension + params.tension_offset + 0.45f * growl_v - 0.40f * fals_v, -1.0f, 1.0f);
+            const float b_val = std::clamp(note.breathiness + params.breathiness_offset + 0.55f * fals_v + 0.65f * (1.0f - voic_v), -1.0f, 1.0f);
+            const float g_val = std::clamp(note.gender + params.gender_offset + (fmt_v / 12.0f) - 0.22f * fals_v, -1.0f, 1.0f);
             const float v_val = std::clamp(note.velocity * params.velocity_scale, 0.25f, 2.0f);
 
             for (int f = 0; f < pf; ++f) {
                 const float frac = static_cast<float>(f) / static_cast<float>(std::max(1, pf));
                 const float time_sec = static_cast<float>(f) / static_cast<float>(frames_per_sec);
-                // Smooth musical portamento on note onset (first 5 frames) + natural vibrato on held vowels
+                // Smooth musical portamento on note onset (first 5 frames) + natural vibrato + growl roughness
                 float glide_w = (i == 0 && f < 5) ? (static_cast<float>(f + 1) / 5.0f) : 1.0f;
                 float smooth_midi = prev_midi_f + glide_w * (target_midi - prev_midi_f);
                 const float vib_env = (slots[i].is_vowel && pf >= 14) ? std::max(0.0f, (frac - 0.25f) / 0.75f) : 0.0f;
+                const float growl_mod = (slots[i].is_vowel && growl_v > 0.01f)
+                                            ? (growl_v * 0.42f * std::sin(6.2831853f * 28.0f * time_sec))
+                                            : 0.0f;
                 const float midi_f = smooth_midi + vib_env * note.vibrato_depth *
-                                     std::sin(6.2831853f * note.vibrato_rate_hz * time_sec);
+                                     std::sin(6.2831853f * note.vibrato_rate_hz * time_sec) + growl_mod;
                 const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);
                 f0_frames.push_back(hz);
-                f0_voc.push_back(is_sp ? 0.0f : hz);
+                f0_voc.push_back((is_sp || voic_v < 0.15f) ? 0.0f : hz);
                 tension_frames.push_back(t_val);
                 breath_frames.push_back(b_val);
                 gender_frames.push_back(g_val);
@@ -257,13 +302,40 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
 #ifdef KUSEU_HAS_ONNXRUNTIME
     {
         Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        std::vector<float> spk_seq(static_cast<size_t>(num_frames) * spk_embed_.size());
+        // P0-2: Frame-level Voice Color speaker-embedding morphing (smooth linear interpolation)
+        const std::vector<float>* emb_a = &spk_embed_;
+        const std::vector<float>* emb_b = &spk_embed_;
+        if (!params.voice_color_a.empty()) {
+            if (auto it = voice_color_embeds_.find(params.voice_color_a); it != voice_color_embeds_.end()) {
+                emb_a = &it->second;
+            }
+        }
+        if (!params.voice_color_b.empty()) {
+            if (auto it = voice_color_embeds_.find(params.voice_color_b); it != voice_color_embeds_.end()) {
+                emb_b = &it->second;
+            }
+        }
+        const float mix = std::clamp(params.voice_color_mix, 0.0f, 1.0f);
+        const size_t emb_dim = spk_embed_.size();
+        std::vector<float> spk_seq(static_cast<size_t>(num_frames) * emb_dim);
         for (int f = 0; f < num_frames; ++f) {
-            std::copy(spk_embed_.begin(), spk_embed_.end(),
-                      spk_seq.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(f) * spk_embed_.size()));
+            float* dst = spk_seq.data() + static_cast<size_t>(f) * emb_dim;
+            if (emb_a == emb_b || mix <= 1e-4f) {
+                std::copy(emb_a->begin(), emb_a->end(), dst);
+            } else if (mix >= 1.0f - 1e-4f) {
+                std::copy(emb_b->begin(), emb_b->end(), dst);
+            } else {
+                const float w0 = 1.0f - mix;
+                for (size_t d = 0; d < emb_dim; ++d) {
+                    dst[d] = w0 * (*emb_a)[d] + mix * (*emb_b)[d];
+                }
+            }
         }
         float depth_val = params.depth;
-        int64_t steps_val = std::clamp(params.diffusion_steps, 1, 100);
+        int64_t steps_val = std::clamp(
+            params.diffusion_steps > 0 ? params.diffusion_steps
+                                       : AneAcousticEngine::default_steps_for_quality(params.quality),
+            1, 100);
         const int64_t tok_shape[2] = {1, num_tokens};
         const int64_t frm_shape[2] = {1, num_frames};
         const int64_t spk_shape[3] = {1, num_frames, static_cast<int64_t>(spk_embed_.size())};
@@ -299,7 +371,8 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
 
             AneAcousticEngine::DiffusionStats dstats{};
             mel_rm = ane_acoustic_.sample_mel_arbitrary(
-                cond_ptr, xinit_ptr, num_frames, static_cast<int>(steps_val), depth_val, 42, &dstats);
+                cond_ptr, xinit_ptr, num_frames, static_cast<int>(steps_val),
+                depth_val, 42, &dstats, params.solver);
             acoustic_ms = dstats.total_ms;
             used_ane_ac = true;
         } else if (ort_->acoustic_sess) {

@@ -279,6 +279,22 @@ bool DictionaryPhonemizer::apply_articulation_preset(UstxNote& note, const std::
         note.breathiness = (preset == "whisper") ? 0.90f : 0.65f;
         note.velocity = 0.85f;
         note.vibrato_depth = 0.15f;
+        note.voicing = (preset == "whisper") ? 0.12f : 0.75f;
+        return true;
+    }
+    if (preset == "growl") {
+        note.tension = 0.75f;
+        note.breathiness = 0.10f;
+        note.velocity = 1.25f;
+        note.growl = 0.85f;
+        note.vibrato_depth = 0.20f;
+        return true;
+    }
+    if (preset == "falsetto") {
+        note.tension = -0.45f;
+        note.breathiness = 0.55f;
+        note.falsetto = 0.90f;
+        note.vibrato_depth = 0.35f;
         return true;
     }
     if (preset == "operatic") {

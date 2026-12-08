@@ -39,6 +39,12 @@ struct UstxNote {
     float breathiness = 0.0f;    // [-1, +1]
     float velocity = 1.0f;       // [0.5, 2.0]
     float gender = 0.0f;         // [-1, +1]
+
+    // P1-2: Advanced vocal texture dimensions (aligned with HiFiSampler & TCSinger 2)
+    float growl = 0.0f;          // [0, 1] subharmonic vocal fry / rock growl (HG)
+    float falsetto = 0.0f;       // [0, 1] head-voice / falsetto register blend
+    float voicing = 1.0f;        // [0, 1] voiced vs unvoiced/whisper ratio (Hv)
+    float formant_shift = 0.0f;  // [-12, +12] semitones formant-preserving shift (PC-NSF-HiFiGAN)
 };
 
 struct UstxProject {

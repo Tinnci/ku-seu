@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace kuseu::diffsinger {
@@ -17,6 +18,8 @@ struct GlobalSynthParams {
     double bpm = 135.0;
     dsp::TempoMap tempo_map{135.0};
     bool has_tempo_map = false;
+    RenderQuality quality = RenderQuality::HQ;
+    OdeSolver solver = OdeSolver::Euler;
     int diffusion_steps = 20;
     float depth = 1.0f;
     float tension_offset = 0.0f;
@@ -24,7 +27,15 @@ struct GlobalSynthParams {
     float gender_offset = 0.0f;
     float velocity_scale = 1.0f;
     float pitch_shift_semitones = 0.0f;
-    bool use_ane_acoustic = true;      // P2-A: use 7.09 TFLOPS ANE LynxNet2 diffusion!
+    float growl_offset = 0.0f;
+    float falsetto_offset = 0.0f;
+    float voicing_scale = 1.0f;
+    float formant_shift_semitones = 0.0f;
+    // P0-2: Voice Color continuous speaker-embedding morphing
+    std::string voice_color_a;
+    std::string voice_color_b;
+    float voice_color_mix = 0.0f;      // [0..1] 0=color_a, 1=color_b
+    bool use_ane_acoustic = true;      // P2-A: use 7.09 TFLOPS ANE LynxNet2 diffusion/flow
     bool use_neural_predictors = true; // P2-B: use dsdur/dspitch/dsvariance when present
 };
 
@@ -65,9 +76,15 @@ public:
     const VoicebankConfig& voicebank() const noexcept { return vb_; }
     const DictionaryPhonemizer& phonemizer() const noexcept { return phonemizer_; }
     DictionaryPhonemizer& phonemizer() noexcept { return phonemizer_; }
+    AneVocoder& ane_vocoder() noexcept { return ane_vocoder_; }
+
+    // P0-2: Voice Color catalog & P2: zero-shot custom speaker embedding injection
+    std::vector<std::string> voice_colors() const;
+    void set_custom_speaker_embed(const std::string& name, std::vector<float> emb);
 
     // Synthesizes a list of UstxNotes (respecting per-note phoneme overrides, timing ratios,
-    // pitch bends, vibrato, tension, breathiness, gender, velocity) into a 44.1 kHz RenderedPhrase.
+    // pitch bends, vibrato, tension, breathiness, gender, velocity, growl/falsetto/voicing,
+    // and Voice Color frame-level embedding morphing) into a 44.1 kHz RenderedPhrase.
     std::shared_ptr<const dsp::RenderedPhrase> synthesize_notes(
         std::vector<UstxNote> notes,
         const GlobalSynthParams& params,
@@ -81,6 +98,7 @@ private:
     AneAcousticEngine ane_acoustic_;
     AneVocoder ane_vocoder_;
     std::vector<float> spk_embed_;
+    std::unordered_map<std::string, std::vector<float>> voice_color_embeds_;
 };
 
 } // namespace kuseu::diffsinger

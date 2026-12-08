@@ -73,7 +73,11 @@ void print_usage() {
         "  phonemes validate <spec> [lang]           Validate phonemes against voicebank phonemes.json\n"
         "  phonemes set <id> <spec>                  Override note phonemes (e.g. \"s ah m\" or \"en/s en/ah en/m\")\n"
         "  phonemes timing <id> <r1,r2,...>          Set per-phoneme duration ratios (e.g. \"0.2,0.6,0.2\")\n"
-        "  phonemes preset <id> <style>              Apply preset: belting|legato|staccato|breathy|whisper|operatic\n"
+        "  phonemes preset <id> <style>              Apply preset: belting|legato|staccato|breathy|whisper|growl|falsetto|operatic\n"
+        "  voice-colors                              List available Voice Color embeddings\n"
+        "  hifisampler load <oto_dir>                Load classic UTAU .oto sample voicebank into ANE HiFiSampler\n"
+        "  vocal import <dry.wav>                    Transcribe dry vocal WAV -> editable UstxNotes (SRF-SVB)\n"
+        "  vocal clone <ref_5s.wav> [name]           Extract 5s zero-shot timbre embedding (SPSinger)\n"
         "  ustx load <path.ustx>                     Load OpenUtau .ustx project into ku-seu\n"
         "  ustx save <path.ustx>                     Save current project with phoneme overrides to .ustx\n"
         "  midi export <path.mid>                    Export notes + lyrics as Standard MIDI (.mid) for DAW tracks\n"
@@ -162,6 +166,29 @@ int main(int argc, char** argv) {
         if (sub == "export") {
             return http_call(port, "POST", "/v1/midi/export",
                              "{\"path\":\"" + json_esc(argv[argi++]) + "\"}");
+        }
+    }
+    if (cmd == "voice-colors") {
+        return http_call(port, "GET", "/v1/voice_colors", "");
+    }
+    if (cmd == "hifisampler" && argi + 1 < argc) {
+        std::string sub = argv[argi++];
+        if (sub == "load") {
+            return http_call(port, "POST", "/v1/hifisampler/load",
+                             "{\"path\":\"" + json_esc(argv[argi++]) + "\"}");
+        }
+    }
+    if (cmd == "vocal" && argi + 1 < argc) {
+        std::string sub = argv[argi++];
+        if (sub == "import") {
+            return http_call(port, "POST", "/v1/vocal/import",
+                             "{\"path\":\"" + json_esc(argv[argi++]) + "\"}");
+        }
+        if (sub == "clone") {
+            std::string wp = argv[argi++];
+            std::string nm = (argi < argc) ? argv[argi++] : "cloned";
+            return http_call(port, "POST", "/v1/vocal/clone",
+                             "{\"path\":\"" + json_esc(wp) + "\",\"name\":\"" + json_esc(nm) + "\"}");
         }
     }
     if (cmd == "render") {
