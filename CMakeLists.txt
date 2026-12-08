@@ -8,9 +8,23 @@ if(NOT KUSEU_VERSION_NUMERIC)
   message(FATAL_ERROR "Invalid VERSION file content: '${KUSEU_VERSION_FULL}' (expected MAJOR.MINOR.PATCH[-prerelease])")
 endif()
 
+execute_process(
+  COMMAND git rev-parse --short HEAD
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  OUTPUT_VARIABLE KUSEU_GIT_SHA
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT KUSEU_GIT_SHA)
+  set(KUSEU_GIT_SHA "unknown")
+endif()
+
 project(ku-seu VERSION ${KUSEU_VERSION_NUMERIC} LANGUAGES C CXX OBJCXX)
-add_compile_definitions(KUSEU_VERSION_STRING="${KUSEU_VERSION_FULL}")
-message(STATUS "ku-seu version: ${KUSEU_VERSION_FULL} (CMake numeric: ${PROJECT_VERSION})")
+add_compile_definitions(
+  KUSEU_VERSION_STRING="${KUSEU_VERSION_FULL}"
+  KUSEU_GIT_SHA="${KUSEU_GIT_SHA}"
+)
+message(STATUS "ku-seu version: ${KUSEU_VERSION_FULL} (${KUSEU_GIT_SHA}, CMake numeric: ${PROJECT_VERSION})")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

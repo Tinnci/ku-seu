@@ -158,6 +158,9 @@ std::string VocalSession::handle_http_request(const std::string& method,
            << ",\"pitch\":" << (last_stats_.has_pitch_predictor ? "true" : "false")
            << ",\"variance\":" << (last_stats_.has_variance_predictor ? "true" : "false") << "}"
            << ",\"samples\":" << last_stats_.num_samples << "}"
+           << ",\"build\":{\"version\":\"" << KUSEU_VERSION_STRING
+           << "\",\"channel\":\"" << KUSEU_CHANNEL_STRING
+           << "\",\"git_sha\":\"" << KUSEU_GIT_SHA << "\"}"
            << ",\"languages\":[";
         auto langs = engine_.phonemizer().supported_languages();
         for (size_t i = 0; i < langs.size(); ++i) {

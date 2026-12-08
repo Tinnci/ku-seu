@@ -99,8 +99,12 @@ int main(int argc, char** argv) {
     }
 
     std::string cmd = argv[argi++];
+    if (cmd == "--version-short") {
+        std::printf("%s\n", KUSEU_VERSION_STRING);
+        return 0;
+    }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
-        std::printf("kuseu-cli %s\n", KUSEU_VERSION_STRING);
+        std::printf("kuseu-cli %s (%s, %s)\n", KUSEU_VERSION_STRING, KUSEU_CHANNEL_STRING, KUSEU_GIT_SHA);
         return 0;
     }
     if (cmd == "status") {

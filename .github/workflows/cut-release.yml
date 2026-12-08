@@ -3,20 +3,26 @@ name: Cut Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "SemVer version without 'v' prefix (e.g. 0.1.0, 0.2.0-rc.1, 0.2.0-dev.1)"
+      bump:
+        description: "Version bump mode (auto-computes next SemVer & channel)"
         required: true
-        type: string
-      channel:
-        description: "Release channel (stable -> ku-seu.vst3, dev -> ku-seu-dev.vst3)"
-        required: true
-        default: "stable"
+        default: "release"
         type: choice
         options:
-          - stable
+          - release
+          - patch
+          - minor
+          - major
+          - rc
           - dev
+          - custom
+      custom_version:
+        description: "Only used when bump=custom (e.g. 0.2.0 or 0.2.0-dev.1)"
+        required: false
+        default: ""
+        type: string
       dry_run:
-        description: "Preview only (do not commit, tag, or publish)"
+        description: "Preview version & grouped changelog without committing, tagging, or publishing"
         required: false
         default: false
         type: boolean
@@ -30,91 +36,61 @@ concurrency:
 
 jobs:
   cut:
-    name: Bump VERSION, Update CHANGELOG & Tag
+    name: Compute SemVer, Update CHANGELOG & Tag
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.prep.outputs.tag }}
-      channel: ${{ inputs.channel }}
+      channel: ${{ steps.prep.outputs.channel }}
     steps:
-      - name: Checkout main (full history for changelog)
+      - name: Checkout main (full history & tags)
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
 
-      - name: Validate SemVer & prepare release metadata
+      - name: Compute next SemVer & channel via scripts/version_tool.py
         id: prep
         run: |
-          VER="${{ inputs.version }}"
-          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid SemVer '${VER}'. Expected MAJOR.MINOR.PATCH[-prerelease]"
-            exit 1
-          fi
-          TAG="v${VER}"
+          META="$(python3 scripts/version_tool.py bump "${{ inputs.bump }}" --custom "${{ inputs.custom_version }}")"
+          echo "${META}"
+          VER="$(echo "${META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          TAG="$(echo "${META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])')"
+          CHAN="$(echo "${META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["channel"])')"
           if git rev-parse "${TAG}" >/dev/null 2>&1; then
             echo "::error::Tag '${TAG}' already exists!"
             exit 1
           fi
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "channel=${CHAN}" >> "${GITHUB_OUTPUT}"
 
-      - name: Update VERSION & CHANGELOG.md
+      - name: Update VERSION & grouped Conventional CHANGELOG.md
         run: |
           VER="${{ steps.prep.outputs.version }}"
-          TODAY="$(date -u +%Y-%m-%d)"
-          LAST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-          RANGE="${LAST_TAG:+${LAST_TAG}..}HEAD"
-          COMMITS="$(git log "${RANGE}" --no-merges --pretty=format:"- %s (%h)")"
-
-          echo "=== Cut Release Preview ==="
-          echo "  Version : ${VER}"
-          echo "  Tag     : v${VER}"
-          echo "  Channel : ${{ inputs.channel }}"
-          echo "  Dry Run : ${{ inputs.dry_run }}"
-          echo "  Prev Tag: ${LAST_TAG:-<initial>}"
-
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo ""
-            echo "[dry-run] Commits to include:"
-            echo "${COMMITS}" | head -n 30
+            echo "=== [dry-run] Target: v${VER} (channel=${{ steps.prep.outputs.channel }}) ==="
+            python3 scripts/version_tool.py changelog "${VER}" --dry-run
             exit 0
           fi
-
           printf '%s\n' "${VER}" > VERSION
-
-          if ! grep -q "^## \[${VER}\]" CHANGELOG.md; then
-            python3 - "${VER}" "${TODAY}" "${COMMITS}" <<'PY'
-          import sys
-          from pathlib import Path
-
-          ver, today, commits = sys.argv[1], sys.argv[2], sys.argv[3]
-          p = Path("CHANGELOG.md")
-          text = p.read_text(encoding="utf-8")
-          marker = "## [Unreleased]\n"
-          section = f"## [{ver}] - {today}\n### Changed\n{commits}\n\n"
-          if marker in text:
-              text = text.replace(marker, marker + "\n" + section, 1)
-          else:
-              text = section + text
-          p.write_text(text, encoding="utf-8")
-          PY
-          fi
+          python3 scripts/version_tool.py changelog "${VER}"
 
       - name: Commit VERSION/CHANGELOG, create annotated tag & push
         if: ${{ !inputs.dry_run }}
         run: |
           TAG="${{ steps.prep.outputs.tag }}"
+          CHAN="${{ steps.prep.outputs.channel }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           if [ -n "$(git status --porcelain VERSION CHANGELOG.md)" ]; then
             git add VERSION CHANGELOG.md
-            git commit -m "chore(release): cut ${TAG} (${{ inputs.channel }})"
+            git commit -m "chore(release): cut ${TAG} (${CHAN})"
             git push origin main
           fi
 
-          git tag -a "${TAG}" -m "ku-seu ${TAG} (${{ inputs.channel }})"
+          git tag -a "${TAG}" -m "ku-seu ${TAG} (${CHAN})"
           git push origin "${TAG}"
 
   publish:
