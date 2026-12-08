@@ -59,6 +59,14 @@ int json_get_int(const std::string& body, const std::string& key, int def = 0) {
     return std::atoi(body.c_str() + colon + 1);
 }
 
+double json_get_double(const std::string& body, const std::string& key, double def = 0.0) {
+    auto pos = body.find("\"" + key + "\"");
+    if (pos == std::string::npos) return def;
+    auto colon = body.find(':', pos + key.size() + 2);
+    if (colon == std::string::npos) return def;
+    return std::atof(body.c_str() + colon + 1);
+}
+
 std::vector<float> json_get_float_array(const std::string& body, const std::string& key) {
     std::vector<float> out;
     auto pos = body.find("\"" + key + "\"");
@@ -305,6 +313,82 @@ std::string VocalSession::handle_http_request(const std::string& method,
         }
         revision_.fetch_add(1, std::memory_order_release);
         return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/notes/sync_midi") {
+        // Bidirectional DAW -> ku-seu MIDI sync:
+        // Expects {"notes":[{"beat":8.0,"duration_beats":0.5,"midi":73},...]}
+        // Updates pitch & timing of existing notes while preserving lyrics, phonemes & expression.
+        struct IncomingMidi {
+            int64_t pos_ticks = 0;
+            int64_t dur_ticks = 480;
+            int midi = 60;
+        };
+        std::vector<IncomingMidi> incoming;
+        size_t pos = body.find("\"notes\"");
+        if (pos != std::string::npos) {
+            pos = body.find('[', pos);
+            while (pos != std::string::npos) {
+                size_t obj_start = body.find('{', pos);
+                if (obj_start == std::string::npos) break;
+                size_t obj_end = body.find('}', obj_start);
+                if (obj_end == std::string::npos) break;
+                std::string obj = body.substr(obj_start, obj_end - obj_start + 1);
+                double beat = json_get_double(obj, "beat", -1.0);
+                double dur_b = json_get_double(obj, "duration_beats", 0.5);
+                int midi = json_get_int(obj, "midi", -1);
+                if (beat >= 0.0 && midi >= 0 && midi <= 127) {
+                    incoming.push_back({
+                        static_cast<int64_t>(std::llround(beat * 480.0)),
+                        std::max<int64_t>(30, static_cast<int64_t>(std::llround(dur_b * 480.0))),
+                        midi
+                    });
+                }
+                pos = obj_end + 1;
+            }
+        }
+        if (incoming.empty()) {
+            return "{\"ok\":false,\"error\":\"no valid midi notes in payload\"}";
+        }
+        std::sort(incoming.begin(), incoming.end(), [](const IncomingMidi& a, const IncomingMidi& b) {
+            return a.pos_ticks < b.pos_ticks;
+        });
+
+        size_t updated = 0, added = 0;
+        const size_t existing_n = project_.notes.size();
+        for (size_t i = 0; i < incoming.size(); ++i) {
+            if (i < existing_n) {
+                auto& dst = project_.notes[i];
+                if (dst.position_ticks != incoming[i].pos_ticks ||
+                    dst.duration_ticks != incoming[i].dur_ticks ||
+                    dst.midi_note != incoming[i].midi) {
+                    dst.position_ticks = incoming[i].pos_ticks;
+                    dst.duration_ticks = incoming[i].dur_ticks;
+                    dst.midi_note = incoming[i].midi;
+                    ++updated;
+                }
+            } else {
+                diffsinger::UstxNote n;
+                n.position_ticks = incoming[i].pos_ticks;
+                n.duration_ticks = incoming[i].dur_ticks;
+                n.midi_note = incoming[i].midi;
+                n.lyric = "la";
+                n.lang = project_.default_lang;
+                project_.notes.push_back(std::move(n));
+                ++added;
+            }
+        }
+        if (incoming.size() < existing_n) {
+            project_.notes.resize(incoming.size());
+        }
+        if (added > 0) {
+            engine_.phonemizer().phonemize_notes(project_.notes, project_.default_lang);
+        }
+        revision_.fetch_add(1, std::memory_order_release);
+        std::ostringstream ss;
+        ss << "{\"ok\":true,\"total\":" << project_.notes.size()
+           << ",\"updated\":" << updated << ",\"added\":" << added << "}";
+        return ss.str();
     }
 
     if (method == "POST" && route == "/v1/midi/export") {

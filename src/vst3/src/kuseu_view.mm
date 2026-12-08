@@ -79,6 +79,11 @@ struct VocalNote {
 constexpr int kExprResolution = 4; // 4 control points per beat
 constexpr int kMaxBeats = 380;
 
+struct StudioSnapshot {
+    std::vector<VocalNote> notes;
+    std::vector<float> exprCurves[4];
+};
+
 } // namespace
 
 @interface KuSeuVocalStudioView : NSView <NSTextFieldDelegate> {
@@ -130,6 +135,16 @@ constexpr int kMaxBeats = 380;
     double _dawBeat;
     float _meterL;
     float _meterR;
+
+    // Pillar A & C: Auto-Render, Follow Playhead, Undo/Redo, Active Preset, Visual Phoneme Popover
+    bool _followPlayhead;
+    bool _autoRendering;
+    uint64_t _autoRenderGen;
+    int _activePresetIdx; // -1 none, 0:belting, 1:legato, 2:breathy, 3:whisper
+    int _popoverNoteIdx;
+    int _popoverPhonemeIdx;
+    std::vector<StudioSnapshot> _undoStack;
+    std::vector<StudioSnapshot> _redoStack;
 }
 - (instancetype)initWithFrame:(NSRect)frame controller:(Steinberg::Vst::EditController*)ctrl;
 - (void)syncMetalDrawableSize;
@@ -165,7 +180,13 @@ constexpr int kMaxBeats = 380;
         _dawBeat = 0.0;
         _meterL = 0.0f;
         _meterR = 0.0f;
-        _statusBanner = "Agent API :59990 Ready · Click [Phonemes] or Double-click Note";
+        _followPlayhead = true;
+        _autoRendering = false;
+        _autoRenderGen = 0;
+        _activePresetIdx = -1;
+        _popoverNoteIdx = -1;
+        _popoverPhonemeIdx = -1;
+        _statusBanner = "Auto-Render ON (300ms) · Right-click note for Phoneme Picker · Cmd+Z Undo";
 
         _macros[0] = 0.58f; // Tension (Broadway belt warmth)
         _macros[1] = 0.28f; // Breathiness
@@ -289,6 +310,14 @@ constexpr int kMaxBeats = 380;
                     s->_dawPlaying = play;
                     s->_dawBeat = beat;
                     if (conn && bpm > 10.0) s->_bpm = bpm;
+                    // Follow Playhead: smoothly keep DAW playhead inside visible piano roll viewport
+                    if (play && s->_followPlayhead) {
+                        const float W = static_cast<float>(s.bounds.size.width);
+                        const float visBeats = std::max(4.0f, (W - 58.0f) / s->_pxPerBeat);
+                        if (beat < s->_scrollX + 0.5 || beat > s->_scrollX + visBeats - 1.5) {
+                            s->_scrollX = std::max(0.0f, static_cast<float>(beat) - visBeats * 0.22f);
+                        }
+                    }
                     needsRedraw = true;
                 }
                 const float nextL = std::max(pkL, s->_meterL * 0.84f);
@@ -443,20 +472,259 @@ constexpr int kMaxBeats = 380;
     [self.window makeFirstResponder:_lyricField];
 }
 
+- (void)pushUndoSnapshot {
+    StudioSnapshot snap;
+    snap.notes = _notes;
+    for (int l = 0; l < 4; ++l) snap.exprCurves[l] = _exprCurves[l];
+    _undoStack.push_back(std::move(snap));
+    if (_undoStack.size() > 64) _undoStack.erase(_undoStack.begin());
+    _redoStack.clear();
+}
+
+- (void)performUndo {
+    if (_undoStack.empty()) return;
+    StudioSnapshot cur;
+    cur.notes = _notes;
+    for (int l = 0; l < 4; ++l) cur.exprCurves[l] = _exprCurves[l];
+    _redoStack.push_back(std::move(cur));
+    StudioSnapshot prev = std::move(_undoStack.back());
+    _undoStack.pop_back();
+    _notes = std::move(prev.notes);
+    for (int l = 0; l < 4; ++l) _exprCurves[l] = std::move(prev.exprCurves[l]);
+    _statusBanner = "Undo applied";
+    [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
+    [self renderFrame];
+}
+
+- (void)performRedo {
+    if (_redoStack.empty()) return;
+    StudioSnapshot cur;
+    cur.notes = _notes;
+    for (int l = 0; l < 4; ++l) cur.exprCurves[l] = _exprCurves[l];
+    _undoStack.push_back(std::move(cur));
+    StudioSnapshot next = std::move(_redoStack.back());
+    _redoStack.pop_back();
+    _notes = std::move(next.notes);
+    for (int l = 0; l < 4; ++l) _exprCurves[l] = std::move(next.exprCurves[l]);
+    _statusBanner = "Redo applied";
+    [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
+    [self renderFrame];
+}
+
+// Debounced 300ms local phrase auto-render on Apple M6 ANE (edit -> hear automatically)
+- (void)scheduleAutoRenderAroundNote:(int)noteIdx {
+    if (!_session) return;
+    const uint64_t gen = ++_autoRenderGen;
+    const int startNote = std::max(0, noteIdx - 3);
+    const int count = 12;
+    __weak KuSeuVocalStudioView* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.30 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        KuSeuVocalStudioView* s = weakSelf;
+        if (!s || s->_autoRenderGen != gen) return;
+        s->_autoRendering = true;
+        [s renderFrame];
+        auto sess = s->_session;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (sess) {
+                sess->handle_http_request(
+                    "POST", "/v1/render",
+                    "{\"start_note\":" + std::to_string(startNote) +
+                    ",\"count\":" + std::to_string(count) + ",\"steps\":16}");
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                KuSeuVocalStudioView* s2 = weakSelf;
+                if (!s2) return;
+                if (s2->_autoRenderGen == gen) {
+                    s2->_autoRendering = false;
+                    [s2 renderFrame];
+                }
+            });
+        });
+    });
+}
+
+- (void)applyPresetIndex:(int)presetIdx {
+    if (_selectedNote < 0 || static_cast<size_t>(_selectedNote) >= _notes.size()) return;
+    static const char* kPresets[4] = {"belting", "legato", "breathy", "whisper"};
+    if (presetIdx < 0 || presetIdx >= 4) return;
+    [self pushUndoSnapshot];
+    _activePresetIdx = presetIdx;
+    auto& vn = _notes[static_cast<size_t>(_selectedNote)];
+    kuseu::diffsinger::DictionaryPhonemizer::apply_articulation_preset(vn.raw, kPresets[presetIdx]);
+    vn.vibrato_depth = vn.raw.vibrato_depth;
+    if (_session) {
+        _session->handle_http_request(
+            "POST", "/v1/phonemes/preset",
+            "{\"id\":" + std::to_string(_selectedNote) + ",\"preset\":\"" + kPresets[presetIdx] + "\"}");
+    }
+    _statusBanner = std::string("Applied preset: ") + kPresets[presetIdx] + " (Auto-Rendering ANE...)";
+    [self scheduleAutoRenderAroundNote:_selectedNote];
+    [self renderFrame];
+}
+
+// Zero-friction visual phoneme popover menu (click phoneme chip or right-click note)
+- (void)showPhonemePopoverForNote:(int)noteIdx phonemeIdx:(int)phIdx atPoint:(NSPoint)pt {
+    if (noteIdx < 0 || static_cast<size_t>(noteIdx) >= _notes.size()) return;
+    _popoverNoteIdx = noteIdx;
+    const auto& phs = _notes[static_cast<size_t>(noteIdx)].phonemes;
+    _popoverPhonemeIdx = (phIdx >= 0 && static_cast<size_t>(phIdx) < phs.size()) ? phIdx : 0;
+
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Phoneme Picker"];
+    NSString* curSym = (!phs.empty())
+        ? [NSString stringWithUTF8String:phs[static_cast<size_t>(_popoverPhonemeIdx)].c_str()]
+        : @"(none)";
+    NSMenuItem* hdr = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Replace [%@] (Slot #%d)", curSym, _popoverPhonemeIdx + 1]
+                                                 action:nil keyEquivalent:@""];
+    hdr.enabled = NO;
+    [menu addItem:hdr];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    // Show clean vowel & consonant candidate chips (without needing to type "en/")
+    NSArray<NSString*>* vowels = @[@"aa", @"ae", @"ah", @"ao", @"aw", @"ay", @"eh", @"er", @"ey", @"ih", @"iy", @"ow", @"uh", @"uw"];
+    NSArray<NSString*>* consonants = @[@"s", @"z", @"sh", @"th", @"f", @"v", @"p", @"b", @"t", @"d", @"k", @"g", @"m", @"n", @"ng", @"l", @"r", @"hh"];
+
+    NSMenuItem* vSub = [[NSMenuItem alloc] initWithTitle:@"Vowels (元音)" action:nil keyEquivalent:@""];
+    NSMenu* vMenu = [[NSMenu alloc] initWithTitle:@"Vowels"];
+    for (NSString* v in vowels) {
+        NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:v action:@selector(onPhonemeMenuItemPicked:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = [NSString stringWithFormat:@"en/%@", v];
+        [vMenu addItem:it];
+    }
+    [menu setSubmenu:vMenu forItem:vSub];
+    [menu addItem:vSub];
+
+    NSMenuItem* cSub = [[NSMenuItem alloc] initWithTitle:@"Consonants (辅音)" action:nil keyEquivalent:@""];
+    NSMenu* cMenu = [[NSMenu alloc] initWithTitle:@"Consonants"];
+    for (NSString* c in consonants) {
+        NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:c action:@selector(onPhonemeMenuItemPicked:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = [NSString stringWithFormat:@"en/%@", c];
+        [cMenu addItem:it];
+    }
+    [menu setSubmenu:cMenu forItem:cSub];
+    [menu addItem:cSub];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem* rawItem = [[NSMenuItem alloc] initWithTitle:@"Edit Raw Phonemes..." action:@selector(onEditRawPhonemesPicked:) keyEquivalent:@""];
+    rawItem.target = self;
+    [menu addItem:rawItem];
+
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:self];
+}
+
+- (void)onPhonemeMenuItemPicked:(NSMenuItem*)sender {
+    if (_popoverNoteIdx < 0 || static_cast<size_t>(_popoverNoteIdx) >= _notes.size()) return;
+    NSString* symObj = sender.representedObject;
+    if (!symObj) return;
+    [self pushUndoSnapshot];
+    auto& vn = _notes[static_cast<size_t>(_popoverNoteIdx)];
+    if (vn.phonemes.empty()) {
+        vn.phonemes.push_back([symObj UTF8String]);
+        vn.phoneme_ratios.push_back(1.0f);
+    } else if (_popoverPhonemeIdx >= 0 && static_cast<size_t>(_popoverPhonemeIdx) < vn.phonemes.size()) {
+        vn.phonemes[static_cast<size_t>(_popoverPhonemeIdx)] = [symObj UTF8String];
+    }
+    vn.raw.has_phoneme_override = true;
+    std::string joined;
+    for (size_t i = 0; i < vn.phonemes.size(); ++i) {
+        if (i > 0) joined += " ";
+        joined += vn.phonemes[i];
+    }
+    if (_session) {
+        _session->handle_http_request(
+            "POST", "/v1/phonemes/set",
+            "{\"id\":" + std::to_string(_popoverNoteIdx) + ",\"phonemes\":\"" + joined + "\"}");
+    }
+    _statusBanner = "Phoneme updated -> [" + joined + "] (Auto-Rendering ANE...)";
+    [self scheduleAutoRenderAroundNote:_popoverNoteIdx];
+    [self renderFrame];
+}
+
+- (void)onEditRawPhonemesPicked:(id)sender {
+    (void)sender;
+    if (_popoverNoteIdx < 0) return;
+    const float W = static_cast<float>(self.bounds.size.width);
+    const float H = static_cast<float>(self.bounds.size.height);
+    float headerH, subBarH, laneH, footerH, keyW;
+    [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
+    const float laneTop = H - footerH - laneH;
+    [self beginInlineEdit:_popoverNoteIdx rect:NSMakeRect(W - 320.0f, laneTop - 26.0f, 200.0f, 22.0f) phonemeMode:true];
+    [self renderFrame];
+}
+
+- (void)keyDown:(NSEvent*)event {
+    if (_lyricField) {
+        [super keyDown:event];
+        return;
+    }
+    const bool cmd = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
+    const bool shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+    NSString* chars = [event.charactersIgnoringModifiers lowercaseString];
+    if (cmd && [chars isEqualToString:@"z"]) {
+        if (shift) [self performRedo];
+        else [self performUndo];
+        return;
+    }
+    if ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"]) {
+        _pxPerBeat = std::clamp(_pxPerBeat * 1.18f, 28.0f, 140.0f);
+        [self renderFrame];
+        return;
+    }
+    if ([chars isEqualToString:@"-"]) {
+        _pxPerBeat = std::clamp(_pxPerBeat / 1.18f, 28.0f, 140.0f);
+        [self renderFrame];
+        return;
+    }
+    [super keyDown:event];
+}
+
+- (void)rightMouseDown:(NSEvent*)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    const float H = static_cast<float>(self.bounds.size.height);
+    float headerH, subBarH, laneH, footerH, keyW;
+    [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
+    const float rulerH = 20.0f;
+    const float gridTop = headerH + subBarH + rulerH;
+    const float laneTop = H - footerH - laneH;
+    const float gridH = laneTop - gridTop;
+    const int nKeys = _maxMidi - _minMidi + 1;
+    const float rowH = gridH / static_cast<float>(nKeys);
+
+    for (int i = 0; i < static_cast<int>(_notes.size()); ++i) {
+        const auto& n = _notes[static_cast<size_t>(i)];
+        float bx = keyW + (static_cast<float>(n.raw.position_ticks) / 480.0f - _scrollX) * _pxPerBeat;
+        float bw = std::max(10.0f, (static_cast<float>(n.raw.duration_ticks) / 480.0f) * _pxPerBeat - 2.0f);
+        float by = gridTop + static_cast<float>(_maxMidi - n.raw.midi_note) * rowH;
+        if (pt.x >= bx && pt.x <= bx + bw && pt.y >= by && pt.y <= by + rowH + 14.0f) {
+            _selectedNote = i;
+            float relX = std::clamp((static_cast<float>(pt.x) - bx) / std::max(1.0f, bw), 0.0f, 0.999f);
+            int phIdx = static_cast<int>(relX * static_cast<float>(std::max<size_t>(1, n.phonemes.size())));
+            [self renderFrame];
+            [self showPhonemePopoverForNote:i phonemeIdx:phIdx atPoint:pt];
+            return;
+        }
+    }
+    [super rightMouseDown:event];
+}
+
 - (void)commitInlineLyricEdit {
     if (_lyricField && _editingNoteIdx >= 0 && static_cast<size_t>(_editingNoteIdx) < _notes.size()) {
         std::string txt = [[_lyricField stringValue] UTF8String];
+        [self pushUndoSnapshot];
         if (_editingPhonemes) {
             auto vr = _phonemizer.parse_and_validate_phonemes(txt, "en");
             if (vr.valid && !vr.resolved.empty()) {
                 _notes[_editingNoteIdx].phonemes.clear();
                 for (const auto& s : vr.resolved) _notes[_editingNoteIdx].phonemes.push_back(s.symbol);
                 _notes[_editingNoteIdx].raw.has_phoneme_override = true;
-                _statusBanner = "Phonemes updated & validated OK";
+                _statusBanner = "Phonemes updated & validated OK (Auto-Rendering ANE...)";
                 if (_session) {
                     _session->handle_http_request("POST", "/v1/phonemes/set",
                         "{\"id\":" + std::to_string(_editingNoteIdx) + ",\"phonemes\":\"" + txt + "\"}");
                 }
+                [self scheduleAutoRenderAroundNote:_editingNoteIdx];
             } else {
                 _statusBanner = "Invalid phoneme symbol — check Chiaki phonemes.json";
             }
@@ -467,6 +735,7 @@ constexpr int kMaxBeats = 380;
                 _session->handle_http_request("POST", "/v1/notes/lyric",
                     "{\"id\":" + std::to_string(_editingNoteIdx) + ",\"lyric\":\"" + txt + "\"}");
             }
+            [self scheduleAutoRenderAroundNote:_editingNoteIdx];
         }
     }
     if (_lyricField) {
@@ -511,15 +780,32 @@ constexpr int kMaxBeats = 380;
     float headerH, subBarH, laneH, footerH, keyW;
     [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
 
-    // 1. Sub-bar clicks: Tool buttons (Select / Pitch / Lyric) & Vocal Macros
+    // 1. Sub-bar clicks: Tool buttons (Select / Pitch / Lyric), Vocal Macros, Follow & Zoom (- / +)
     if (pt.y >= headerH && pt.y < headerH + subBarH) {
         if (pt.x >= 12 && pt.x < 78)  { _tool = ToolMode::Select;    [self renderFrame]; return; }
         if (pt.x >= 82 && pt.x < 156) { _tool = ToolMode::PitchDraw; [self renderFrame]; return; }
         if (pt.x >= 160 && pt.x < 232){ _tool = ToolMode::LyricEdit; [self renderFrame]; return; }
 
-        // 4 interactive Vocal Macro sliders on the right of subBar
-        float mx0 = 260.0f;
-        float mw = std::min(125.0f, (W - mx0 - 20.0f) / 4.0f - 8.0f);
+        // Follow Playhead & Zoom (- / +) pills on right of subBar
+        if (pt.x >= W - 134.0f && pt.x < W - 76.0f) {
+            _followPlayhead = !_followPlayhead;
+            [self renderFrame];
+            return;
+        }
+        if (pt.x >= W - 72.0f && pt.x < W - 46.0f) {
+            _pxPerBeat = std::clamp(_pxPerBeat / 1.18f, 28.0f, 140.0f);
+            [self renderFrame];
+            return;
+        }
+        if (pt.x >= W - 42.0f && pt.x < W - 14.0f) {
+            _pxPerBeat = std::clamp(_pxPerBeat * 1.18f, 28.0f, 140.0f);
+            [self renderFrame];
+            return;
+        }
+
+        // 4 interactive Vocal Macro sliders in middle of subBar
+        float mx0 = 246.0f;
+        float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
         for (int i = 0; i < 4; ++i) {
             float x = mx0 + i * (mw + 8.0f);
             if (pt.x >= x && pt.x <= x + mw) {
@@ -533,37 +819,62 @@ constexpr int kMaxBeats = 380;
         return;
     }
 
-    // 2. Expression Lane header tabs & painting
+    // 1.5 Bar/Beat Ruler click -> center viewport around clicked beat
+    const float rulerH = 20.0f;
+    if (pt.y >= headerH + subBarH && pt.y < headerH + subBarH + rulerH && pt.x >= keyW) {
+        float clickedBeat = _scrollX + (static_cast<float>(pt.x) - keyW) / _pxPerBeat;
+        _scrollX = std::max(0.0f, clickedBeat - 2.0f);
+        [self renderFrame];
+        return;
+    }
+
+    // 2. Expression Lane header tabs, One-click Vocal Presets & painting
     const float laneTop = H - footerH - laneH;
     if (pt.y >= laneTop && pt.y < H - footerH) {
         if (pt.y < laneTop + 24.0f) {
             float tx = keyW + 8.0f;
             for (int l = 0; l < 4; ++l) {
-                if (pt.x >= tx + l * 96.0f && pt.x < tx + (l + 1) * 96.0f - 6.0f) {
+                if (pt.x >= tx + l * 92.0f && pt.x < tx + (l + 1) * 92.0f - 6.0f) {
                     _activeLane = static_cast<ExprLane>(l);
                     [self renderFrame];
                     return;
                 }
             }
-            // One-click [Edit Phonemes] button on right of expression tab bar
+            // One-click Articulation Preset pills: Belt / Legato / Breathy / Whisper
+            if (W >= 900.0f) {
+                float px0 = keyW + 382.0f;
+                for (int p = 0; p < 4; ++p) {
+                    if (pt.x >= px0 + p * 58.0f && pt.x < px0 + p * 58.0f + 54.0f) {
+                        [self applyPresetIndex:p];
+                        return;
+                    }
+                }
+            }
+            // One-click [Phonemes] visual picker button on right of expression tab bar
             if (pt.x >= W - 226.0f && pt.x < W - 116.0f && _selectedNote >= 0) {
-                [self beginInlineEdit:_selectedNote rect:NSMakeRect(W - 320.0f, laneTop - 26.0f, 200.0f, 22.0f) phonemeMode:true];
-                [self renderFrame];
+                [self showPhonemePopoverForNote:_selectedNote phonemeIdx:0 atPoint:pt];
                 return;
             }
             // One-click [Render ANE] button
             if (pt.x >= W - 110.0f && pt.x < W - 12.0f) {
+                _autoRendering = true;
                 _statusBanner = "Rendering phrase on Apple M6 ANE...";
                 [self renderFrame];
                 auto sess = _session;
+                __weak KuSeuVocalStudioView* weakSelf = self;
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     if (sess) {
                         sess->handle_http_request("POST", "/v1/render", "{\"start_note\":0,\"count\":12,\"steps\":20}");
                     }
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        KuSeuVocalStudioView* s = weakSelf;
+                        if (s) { s->_autoRendering = false; [s renderFrame]; }
+                    });
                 });
                 return;
             }
         } else if (pt.x >= keyW) {
+            [self pushUndoSnapshot];
             _draggingLane = true;
             [self paintExprLaneAt:pt];
             [self renderFrame];
@@ -572,7 +883,7 @@ constexpr int kMaxBeats = 380;
     }
 
     // 3. Piano-Roll note hit-testing
-    const float gridTop = headerH + subBarH;
+    const float gridTop = headerH + subBarH + rulerH;
     const float gridH = laneTop - gridTop;
     const int nKeys = _maxMidi - _minMidi + 1;
     const float rowH = gridH / static_cast<float>(nKeys);
@@ -595,6 +906,7 @@ constexpr int kMaxBeats = 380;
                     for (size_t s = 0; s + 1 < _notes[i].phoneme_ratios.size(); ++s) {
                         acc += _notes[i].phoneme_ratios[s];
                         if (std::fabs(relX - acc) < 0.14f) {
+                            [self pushUndoSnapshot];
                             _draggingPhonemeSep = static_cast<int>(s);
                             [self renderFrame];
                             return;
@@ -605,6 +917,7 @@ constexpr int kMaxBeats = 380;
                     bool phMode = (event.modifierFlags & NSEventModifierFlagShift) != 0;
                     [self beginInlineEdit:i rect:NSMakeRect(bx, by, std::max(96.0f, bw), std::max(22.0f, rowH)) phonemeMode:phMode];
                 } else if (_tool == ToolMode::PitchDraw) {
+                    [self pushUndoSnapshot];
                     _draggingPitch = true;
                 }
                 [self renderFrame];
@@ -618,8 +931,8 @@ constexpr int kMaxBeats = 380;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     const float W = static_cast<float>(self.bounds.size.width);
     if (_draggingMacro >= 0) {
-        float mx0 = 260.0f;
-        float mw = std::min(125.0f, (W - mx0 - 20.0f) / 4.0f - 8.0f);
+        float mx0 = 246.0f;
+        float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
         float x = mx0 + _draggingMacro * (mw + 8.0f);
         [self syncMacroToVst:_draggingMacro value:(static_cast<float>(pt.x) - x) / mw];
         [self renderFrame];
@@ -657,7 +970,10 @@ constexpr int kMaxBeats = 380;
         }
         _session->handle_http_request("POST", "/v1/phonemes/timing",
             "{\"id\":" + std::to_string(_selectedNote) + ",\"ratios\":[" + arr + "]}");
-        _statusBanner = "Phoneme timing updated";
+        _statusBanner = "Phoneme timing updated (Auto-Rendering ANE...)";
+        [self scheduleAutoRenderAroundNote:_selectedNote];
+    } else if (_draggingLane || _draggingPitch) {
+        [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
     }
     _draggingLane = false;
     _draggingPitch = false;
@@ -682,7 +998,9 @@ constexpr int kMaxBeats = 380;
 
     float headerH, subBarH, laneH, footerH, keyW;
     [self layoutMetrics:headerH subBarH:subBarH laneH:laneH footerH:footerH keyW:keyW];
-    const float gridTop = headerH + subBarH;
+    const float rulerH = 20.0f;
+    const float rulerTop = headerH + subBarH;
+    const float gridTop = rulerTop + rulerH;
     const float laneTop = H - footerH - laneH;
     const float gridH = laneTop - gridTop;
     const int nKeys = _maxMidi - _minMidi + 1;
@@ -747,13 +1065,18 @@ constexpr int kMaxBeats = 380;
         draw_meter_bar(16.0f, _meterL);
         draw_meter_bar(24.0f, _meterR);
     }
-    // ANE M6 badge
-    push_rect(W - 234, 10, 222, 26, 0.06f, 0.24f, 0.20f, 1.0f);
-    push_rect(W - 224, 19, 8, 8, 0.22f, 0.94f, 0.64f, 1.0f);
+    // ANE M6 badge (turns glowing amber during 300ms debounced Auto-Render)
+    if (_autoRendering) {
+        push_rect(W - 234, 10, 222, 26, 0.30f, 0.20f, 0.06f, 1.0f);
+        push_rect(W - 224, 19, 8, 8, 1.0f, 0.78f, 0.24f, 1.0f);
+    } else {
+        push_rect(W - 234, 10, 222, 26, 0.06f, 0.24f, 0.20f, 1.0f);
+        push_rect(W - 224, 19, 8, 8, 0.22f, 0.94f, 0.64f, 1.0f);
+    }
 
-    // 2. Vocal Studio Sub-Bar (Tools + 4 Vocal Macro Sliders)
+    // 2. Vocal Studio Sub-Bar (Tools + 4 Vocal Macro Sliders + Follow/Zoom)
     push_rect(0, headerH, W, subBarH, 0.08f, 0.095f, 0.13f, 1.0f);
-    push_rect(0, gridTop - 1, W, 1, 0.17f, 0.22f, 0.31f, 1.0f);
+    push_rect(0, rulerTop - 1, W, 1, 0.17f, 0.22f, 0.31f, 1.0f);
     const float toolX[3] = {12, 82, 160};
     const float toolW[3] = {64, 72, 70};
     for (int t = 0; t < 3; ++t) {
@@ -769,12 +1092,30 @@ constexpr int kMaxBeats = 380;
         {0.24f, 0.86f, 0.58f}, // Expression (emerald)
         {0.72f, 0.50f, 0.96f}, // Pitch Shift (violet)
     };
-    float mx0 = 260.0f;
-    float mw = std::min(125.0f, (W - mx0 - 20.0f) / 4.0f - 8.0f);
+    float mx0 = 246.0f;
+    float mw = std::min(116.0f, (W - mx0 - 148.0f) / 4.0f - 8.0f);
     for (int i = 0; i < 4; ++i) {
         float x = mx0 + i * (mw + 8.0f);
         push_rect(x, headerH + 6, mw, 22, 0.11f, 0.13f, 0.18f, 1.0f);
         push_rect(x, headerH + 22, mw * _macros[i], 6, macroCol[i][0], macroCol[i][1], macroCol[i][2], 0.95f);
+    }
+
+    // Follow Playhead + Zoom (- / +) pills on right of Sub-Bar
+    push_rect(W - 134.0f, headerH + 6, 56.0f, 22.0f,
+              _followPlayhead ? 0.10f : 0.12f, _followPlayhead ? 0.36f : 0.14f, _followPlayhead ? 0.40f : 0.19f, 1.0f);
+    push_rect(W - 72.0f, headerH + 6, 26.0f, 22.0f, 0.12f, 0.14f, 0.19f, 1.0f);
+    push_rect(W - 42.0f, headerH + 6, 26.0f, 22.0f, 0.12f, 0.14f, 0.19f, 1.0f);
+
+    // 2.5 Bar/Beat Timeline Ruler
+    push_rect(0, rulerTop, W, rulerH, 0.055f, 0.065f, 0.095f, 1.0f);
+    push_rect(0, gridTop - 1, W, 1, 0.18f, 0.24f, 0.34f, 1.0f);
+    push_rect(0, rulerTop, keyW, rulerH, 0.048f, 0.058f, 0.082f, 1.0f);
+    for (int b = static_cast<int>(std::floor(_scrollX)); b <= static_cast<int>(std::ceil(_scrollX + (W - keyW) / _pxPerBeat)); ++b) {
+        float x = keyW + (static_cast<float>(b) - _scrollX) * _pxPerBeat;
+        if (x < keyW || x > W) continue;
+        bool bar = (b % 4 == 0);
+        push_rect(x, bar ? rulerTop + 3.0f : rulerTop + 12.0f, 1.0f, bar ? rulerH - 3.0f : 8.0f,
+                  bar ? 0.34f : 0.18f, bar ? 0.46f : 0.22f, bar ? 0.64f : 0.30f, 1.0f);
     }
 
     // 3. Piano Keybed + Pitch Lanes
@@ -868,16 +1209,28 @@ constexpr int kMaxBeats = 380;
     // 4 Lane Selector Tabs
     for (int l = 0; l < 4; ++l) {
         bool act = (static_cast<int>(_activeLane) == l);
-        float tx = keyW + 8.0f + l * 96.0f;
-        push_rect(tx, laneTop + 4.0f, 90.0f, 18.0f,
+        float tx = keyW + 8.0f + l * 92.0f;
+        push_rect(tx, laneTop + 4.0f, 86.0f, 18.0f,
                   act ? macroCol[l][0] * 0.35f : 0.10f,
                   act ? macroCol[l][1] * 0.35f : 0.12f,
                   act ? macroCol[l][2] * 0.35f : 0.16f, 1.0f);
         if (act) {
-            push_rect(tx, laneTop + 20.0f, 90.0f, 2.0f, macroCol[l][0], macroCol[l][1], macroCol[l][2], 1.0f);
+            push_rect(tx, laneTop + 20.0f, 86.0f, 2.0f, macroCol[l][0], macroCol[l][1], macroCol[l][2], 1.0f);
         }
     }
-    // One-click [Edit Phonemes] & [Render ANE] action pills
+    // One-click Vocal Articulation Preset pills: Belt / Legato / Breathy / Whisper
+    if (W >= 900.0f) {
+        float px0 = keyW + 382.0f;
+        for (int p = 0; p < 4; ++p) {
+            bool pact = (_activePresetIdx == p);
+            push_rect(px0 + p * 58.0f, laneTop + 4.0f, 54.0f, 18.0f,
+                      pact ? 0.32f : 0.11f, pact ? 0.24f : 0.13f, pact ? 0.42f : 0.18f, 1.0f);
+            if (pact) {
+                push_rect(px0 + p * 58.0f, laneTop + 20.0f, 54.0f, 2.0f, 0.78f, 0.56f, 0.98f, 1.0f);
+            }
+        }
+    }
+    // One-click [Phonemes] & [Render ANE] action pills
     push_rect(W - 226.0f, laneTop + 4.0f, 108.0f, 18.0f, 0.28f, 0.22f, 0.10f, 1.0f);
     push_rect(W - 110.0f, laneTop + 4.0f, 98.0f, 18.0f, 0.08f, 0.34f, 0.24f, 1.0f);
 
@@ -983,8 +1336,10 @@ constexpr int kMaxBeats = 380;
             CGRectMake(48, 26, std::max(260.0f, W - 395.0f), 15), 10,
             _dawPlaying ? [NSColor colorWithRed:0.45 green:0.95 blue:0.78 alpha:1.0]
                         : [NSColor colorWithWhite:0.68 alpha:1.0], NO);
-    add_txt(@"ANE M6 · 7.09 TFLOPS · 131x RT",
-            CGRectMake(W - 210, 16, 194, 15), 10, [NSColor colorWithRed:0.32 green:0.96 blue:0.70 alpha:1.0], YES);
+    add_txt(_autoRendering ? @"ANE M6 · Auto-Rendering..." : @"ANE M6 · 7.09 TFLOPS · 131x RT",
+            CGRectMake(W - 210, 16, 194, 15), 10,
+            _autoRendering ? [NSColor colorWithRed:1.0 green:0.82 blue:0.32 alpha:1.0]
+                           : [NSColor colorWithRed:0.32 green:0.96 blue:0.70 alpha:1.0], YES);
 
     // Tool labels
     add_txt(@"Select", CGRectMake(25, headerH + 10, 44, 15), 10, [NSColor whiteColor], YES);
@@ -1000,6 +1355,24 @@ constexpr int kMaxBeats = 380;
             : [NSString stringWithFormat:@"%.0f%%", _macros[i] * 100.0f];
         add_txt([NSString stringWithFormat:@"%@  %@", macroNames[i], valStr],
                 CGRectMake(x + 6, headerH + 8, mw - 10, 14), 10, [NSColor colorWithWhite:0.90 alpha:1.0], YES);
+    }
+
+    // Follow & Zoom labels
+    add_txt(@"Follow", CGRectMake(W - 124.0f, headerH + 10, 44, 14), 10,
+            _followPlayhead ? [NSColor colorWithRed:0.42 green:0.96 blue:0.90 alpha:1.0]
+                            : [NSColor colorWithWhite:0.65 alpha:1.0], YES);
+    add_txt(@"−", CGRectMake(W - 63.0f, headerH + 8, 16, 16), 13, [NSColor colorWithWhite:0.88 alpha:1.0], YES);
+    add_txt(@"+", CGRectMake(W - 33.0f, headerH + 8, 16, 16), 13, [NSColor colorWithWhite:0.88 alpha:1.0], YES);
+
+    // Bar/Beat Ruler labels
+    add_txt(@"BAR", CGRectMake(14, rulerTop + 4, 34, 12), 8.5, [NSColor colorWithWhite:0.48 alpha:1.0], YES);
+    for (int b = static_cast<int>(std::floor(_scrollX)); b <= static_cast<int>(std::ceil(_scrollX + (W - keyW) / _pxPerBeat)); ++b) {
+        if (b % 4 != 0) continue;
+        float x = keyW + (static_cast<float>(b) - _scrollX) * _pxPerBeat;
+        if (x < keyW || x > W - 36.0f) continue;
+        add_txt([NSString stringWithFormat:@"Bar %d", b / 4 + 1],
+                CGRectMake(x + 4.0f, rulerTop + 4.0f, 44.0f, 13.0f), 9.0,
+                [NSColor colorWithRed:0.62 green:0.74 blue:0.92 alpha:0.90], YES);
     }
 
     // Piano key C-note labels
@@ -1044,10 +1417,19 @@ constexpr int kMaxBeats = 380;
     NSArray<NSString*>* laneNames = @[@"Tension", @"Breathiness", @"Dynamics", @"Gender"];
     add_txt(@"EXPR", CGRectMake(12, laneTop + 7, 40, 14), 9, [NSColor colorWithWhite:0.55 alpha:1.0], YES);
     for (int l = 0; l < 4; ++l) {
-        add_txt(laneNames[l], CGRectMake(keyW + 16.0f + l * 96.0f, laneTop + 6.0f, 80, 14),
+        add_txt(laneNames[l], CGRectMake(keyW + 14.0f + l * 92.0f, laneTop + 6.0f, 78, 14),
                 10, (static_cast<int>(_activeLane) == l) ? [NSColor whiteColor] : [NSColor colorWithWhite:0.60 alpha:1.0], YES);
     }
-    add_txt(@"Edit Phonemes", CGRectMake(W - 214.0f, laneTop + 6.0f, 92, 14),
+    if (W >= 900.0f) {
+        NSArray<NSString*>* presetLabels = @[@"Belt", @"Legato", @"Breathy", @"Whisper"];
+        float px0 = keyW + 382.0f;
+        for (int p = 0; p < 4; ++p) {
+            add_txt(presetLabels[p], CGRectMake(px0 + p * 58.0f + 5.0f, laneTop + 6.0f, 48, 14),
+                    9.5, (_activePresetIdx == p) ? [NSColor colorWithRed:0.92 green:0.80 blue:1.0 alpha:1.0]
+                                                 : [NSColor colorWithWhite:0.66 alpha:1.0], YES);
+        }
+    }
+    add_txt(@"Phonemes ▾", CGRectMake(W - 210.0f, laneTop + 6.0f, 88, 14),
             10, [NSColor colorWithRed:1.0 green:0.84 blue:0.42 alpha:1.0], YES);
     add_txt(@"Render ANE", CGRectMake(W - 96.0f, laneTop + 6.0f, 80, 14),
             10, [NSColor colorWithRed:0.36 green:0.98 blue:0.72 alpha:1.0], YES);
