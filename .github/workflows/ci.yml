@@ -95,7 +95,7 @@ jobs:
           cp build/bin/Release/kuseu_ui_preview dist/
 
       - name: Upload macOS arm64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ku-seu-macos-arm64-${{ github.sha }}
           path: dist/
