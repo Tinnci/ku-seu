@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.25)
-project(ku-seu VERSION 0.1.0 LANGUAGES C CXX OBJCXX)
+
+# Single-source-of-truth version from repository root VERSION (supports SemVer + prerelease, e.g. 0.2.0-rc.1)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" KUSEU_VERSION_RAW)
+string(STRIP "${KUSEU_VERSION_RAW}" KUSEU_VERSION_FULL)
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" KUSEU_VERSION_NUMERIC "${KUSEU_VERSION_FULL}")
+if(NOT KUSEU_VERSION_NUMERIC)
+  message(FATAL_ERROR "Invalid VERSION file content: '${KUSEU_VERSION_FULL}' (expected MAJOR.MINOR.PATCH[-prerelease])")
+endif()
+
+project(ku-seu VERSION ${KUSEU_VERSION_NUMERIC} LANGUAGES C CXX OBJCXX)
+add_compile_definitions(KUSEU_VERSION_STRING="${KUSEU_VERSION_FULL}")
+message(STATUS "ku-seu version: ${KUSEU_VERSION_FULL} (CMake numeric: ${PROJECT_VERSION})")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -166,8 +177,8 @@ if(KUSEU_BUILD_VST3)
       OSX_ARCHITECTURES "arm64"
       MACOSX_BUNDLE_BUNDLE_NAME "ku-seu"
       MACOSX_BUNDLE_GUI_IDENTIFIER "com.kuseu.vst3"
-      MACOSX_BUNDLE_BUNDLE_VERSION "0.1.0"
-      MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
+      MACOSX_BUNDLE_BUNDLE_VERSION "${KUSEU_VERSION_NUMERIC}"
+      MACOSX_BUNDLE_SHORT_VERSION_STRING "${KUSEU_VERSION_FULL}"
       MACOSX_BUNDLE_INFO_STRING "ku-seu ANE Neural Vocal Synthesizer"
     )
     smtg_target_set_bundle(ku-seu

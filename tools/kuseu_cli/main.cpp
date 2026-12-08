@@ -95,6 +95,10 @@ int main(int argc, char** argv) {
     }
 
     std::string cmd = argv[argi++];
+    if (cmd == "--version" || cmd == "-v" || cmd == "version") {
+        std::printf("kuseu-cli %s\n", KUSEU_VERSION_STRING);
+        return 0;
+    }
     if (cmd == "status") {
         return http_call(port, "GET", "/v1/status", "");
     }

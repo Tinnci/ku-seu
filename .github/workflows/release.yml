@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.0 or v0.2.0-rc.1)"
         required: true
         type: string
 
@@ -26,7 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release tag
+      - name: Resolve & validate tag against VERSION (single source of truth)
         id: meta
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -34,7 +34,18 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          FILE_VER="$(tr -d '[:space:]' < VERSION)"
+          if [ "${TAG}" != "v${FILE_VER}" ]; then
+            echo "::error::Tag '${TAG}' does not match VERSION file ('v${FILE_VER}'). Cut releases via ./scripts/cut_release.sh"
+            exit 1
+          fi
+          IS_PRE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${FILE_VER}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
 
       - name: Install build dependencies (Homebrew)
         run: |
@@ -63,9 +74,13 @@ jobs:
             -DVST3_SDK_ROOT="${GITHUB_WORKSPACE}/ref/vst3sdk"
           cmake --build build --parallel
 
-      - name: Run CTest & validate VST3 moduleinfo
+      - name: Verify CTest, binary version, Info.plist & VST3 moduleinfo
         run: |
+          VER="${{ steps.meta.outputs.version }}"
           ctest --test-dir build --output-on-failure
+          test "$(./build/kuseu-cli --version)" = "kuseu-cli ${VER}"
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/VST3/Release/ku-seu.vst3/Contents/Info.plist)"
+          test "${PLIST_VER}" = "${VER}"
           ./build/bin/Release/moduleinfotool -validate -path build/VST3/Release/ku-seu.vst3
 
       - name: Code-sign ku-seu.vst3 (Developer ID or ad-hoc fallback)
@@ -88,10 +103,23 @@ jobs:
           cp -R build/VST3/Release/ku-seu.vst3 "${STAGE}/"
           cp build/kuseu-cli "${STAGE}/"
           cp build/bin/Release/kuseu_ui_preview "${STAGE}/"
-          cp LICENSE README.md "${STAGE}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           shasum -a 256 "${STAGE}.tar.gz" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - "${{ steps.meta.outputs.version }}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          ver = re.escape(sys.argv[1])
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{ver}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if m and m.group(1).strip():
+              Path("RELEASE_NOTES.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          PY
 
       - name: Publish GitHub Release
         env:
@@ -99,7 +127,16 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           ARCHIVE="ku-seu-${TAG}-macos-arm64.tar.gz"
+          FLAGS=()
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          if [ -s RELEASE_NOTES.md ]; then
+            FLAGS+=(--notes-file RELEASE_NOTES.md)
+          else
+            FLAGS+=(--generate-notes)
+          fi
           gh release create "${TAG}" \
             "${ARCHIVE}" SHA256SUMS.txt \
             --title "ku-seu ${TAG}" \
-            --generate-notes
+            "${FLAGS[@]}"

@@ -5,7 +5,7 @@
 
 #define stringPluginName "ku-seu"
 
-BEGIN_FACTORY_DEF("ku-seu", "https://github.com/ku-seu/ku-seu", "mailto:dev@ku-seu.local")
+BEGIN_FACTORY_DEF("ku-seu", "https://github.com/Tinnci/ku-seu", "mailto:dev@ku-seu.local")
 
     DEF_CLASS2(
         INLINE_UID_FROM_FUID(Steinberg::FUID(
@@ -16,7 +16,7 @@ BEGIN_FACTORY_DEF("ku-seu", "https://github.com/ku-seu/ku-seu", "mailto:dev@ku-s
         stringPluginName,
         Steinberg::Vst::kDistributable,
         Steinberg::Vst::PlugType::kInstrumentSynth,
-        "0.1.0",
+        KUSEU_VERSION_STRING,
         kVstVersionString,
         kuseu::vst3::KuSeuProcessor::createInstance)
 
@@ -29,7 +29,7 @@ BEGIN_FACTORY_DEF("ku-seu", "https://github.com/ku-seu/ku-seu", "mailto:dev@ku-s
         stringPluginName " Controller",
         0,
         "",
-        "0.1.0",
+        KUSEU_VERSION_STRING,
         kVstVersionString,
         kuseu::vst3::KuSeuController::createInstance)
 
