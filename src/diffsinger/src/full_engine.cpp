@@ -333,14 +333,19 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
                     const float accent = (slots[i].is_vowel) ? (0.9f * std::sin(3.14159265f * frac)) : 0.0f;
                     midi_f = target_midi + decl * frac + accent;
                 } else {
-                    // Crisp 2-frame onset glide on first vowel only (keeps consonant attack sharp!)
+                    // Crisp 2-frame onset glide on first vowel + natural human micro-prosody
+                    // (subtle slow pitch drift + gentle glottal micro-jitter breaks robotic flatness!)
                     float glide_w = (is_first_vowel && f < 2) ? (static_cast<float>(f + 1) / 2.0f) : 1.0f;
                     float smooth_midi = prev_midi_f + glide_w * (target_midi - prev_midi_f);
                     const float vib_env = (slots[i].is_vowel && pf >= 14) ? std::max(0.0f, (frac - 0.25f) / 0.75f) : 0.0f;
+                    const float micro_prosody = slots[i].is_vowel
+                        ? (0.045f * std::sin(6.2831853f * 1.7f * time_sec + static_cast<float>(tokens.size()) * 0.7f)
+                           + 0.025f * std::sin(6.2831853f * 11.3f * time_sec + static_cast<float>(f) * 0.31f))
+                        : 0.0f;
                     const float growl_mod = (slots[i].is_vowel && growl_v > 0.01f)
                                                 ? (growl_v * 0.42f * std::sin(6.2831853f * 28.0f * time_sec))
                                                 : 0.0f;
-                    midi_f = smooth_midi + vib_env * note.vibrato_depth *
+                    midi_f = smooth_midi + micro_prosody + vib_env * note.vibrato_depth *
                              std::sin(6.2831853f * note.vibrato_rate_hz * time_sec) + growl_mod;
                 }
                 const float hz = 440.0f * std::pow(2.0f, (midi_f - 69.0f) / 12.0f);

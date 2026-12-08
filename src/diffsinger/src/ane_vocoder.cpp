@@ -124,11 +124,21 @@ std::vector<float> AneVocoder::synthesize(
     std::vector<float> har_chunk(static_cast<size_t>(chunk_samples), 0.0f);
     std::vector<float> wav_chunk(static_cast<size_t>(chunk_samples), 0.0f);
 
-    // Precompute raised-cosine crossfade ramp for overlap_samples
-    std::vector<float> fade_in(static_cast<size_t>(overlap_samples));
+    // Edge-trimmed raised-cosine crossfade: discard outer 25% of overlap on BOTH sides
+    // (where HiFi-GAN transposed-conv boundary padding distortion lives) and crossfade
+    // strictly across the clean interior of both chunks — eliminating metallic OLA phasing!
+    std::vector<float> fade_in(static_cast<size_t>(overlap_samples), 0.0f);
+    const int trim = overlap_samples / 4;
+    const int mid_len = std::max(1, overlap_samples - 2 * trim);
     for (int i = 0; i < overlap_samples; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(overlap_samples);
-        fade_in[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(3.14159265358979323846f * t));
+        if (i < trim) {
+            fade_in[static_cast<size_t>(i)] = 0.0f;
+        } else if (i >= overlap_samples - trim) {
+            fade_in[static_cast<size_t>(i)] = 1.0f;
+        } else {
+            const float t = static_cast<float>(i - trim) / static_cast<float>(mid_len);
+            fade_in[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(3.14159265358979323846f * t));
+        }
     }
 
     int chunks = 0;

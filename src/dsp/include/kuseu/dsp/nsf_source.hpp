@@ -18,7 +18,7 @@ struct NsfSourceConfig {
     float noise_std = 0.003f;
     float voiced_threshold = 0.0f;
     float max_f0_hz = 2490.0f; // Supports PC-NSF-HiFiGAN extended soprano range up to D#7 (2489 Hz)
-    bool mini_nsf = false;     // PC-NSF-HiFiGAN MiniNSF mode (anti-aliased harmonic cutoff)
+    bool mini_nsf = true;      // PC-NSF-HiFiGAN MiniNSF mode (anti-aliased harmonic cutoff ON by default)
     // Exact weights extracted from vocoder ONNX (generator.m_source.l_linear)
     std::vector<float> linear_weight; // size = harmonic_num + 1
     float linear_bias = 0.0f;
@@ -33,19 +33,27 @@ inline std::vector<float> synthesize_nsf_source(
     const int n_harm = cfg.harmonic_num + 1;
     std::vector<float> out(static_cast<size_t>(n_samples), cfg.linear_bias);
 
-    // 1. Linearly upsample F0 from [num_frames] -> [n_samples]
+    // 1. UV-safe F0 upsampling: only linearly interpolate when BOTH frames are voiced!
+    //    Across unvoiced/voiced boundaries (0 Hz <-> voiced), step cleanly so we NEVER
+    //    generate metallic 0->F0 chirp sweeps across all 9 harmonics!
     std::vector<float> f0_up(static_cast<size_t>(n_samples), 0.0f);
     for (int t = 0; t < num_frames; ++t) {
         const float f_cur = f0_frames[t];
         const float f_nxt = (t + 1 < num_frames) ? f0_frames[t + 1] : f_cur;
+        const bool both_voiced = (f_cur > cfg.voiced_threshold) && (f_nxt > cfg.voiced_threshold);
         for (int s = 0; s < cfg.hop_size; ++s) {
-            const float alpha = static_cast<float>(s) / static_cast<float>(cfg.hop_size);
-            f0_up[static_cast<size_t>(t * cfg.hop_size + s)] = f_cur + alpha * (f_nxt - f_cur);
+            if (both_voiced) {
+                const float alpha = static_cast<float>(s) / static_cast<float>(cfg.hop_size);
+                f0_up[static_cast<size_t>(t * cfg.hop_size + s)] = f_cur + alpha * (f_nxt - f_cur);
+            } else {
+                f0_up[static_cast<size_t>(t * cfg.hop_size + s)] = f_cur;
+            }
         }
     }
 
     std::mt19937 rng(seed);
     std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::uniform_real_distribution<double> uni01(0.0, 1.0);
 
     std::vector<float> phase_buf(static_cast<size_t>(n_samples));
     std::vector<float> sin_buf(static_cast<size_t>(n_samples));
@@ -53,15 +61,17 @@ inline std::vector<float> synthesize_nsf_source(
     const float inv_sr = 1.0f / static_cast<float>(cfg.sample_rate);
     const float unvoiced_std = cfg.sine_amp / 3.0f;
 
-    // 2. Accumulate phase per harmonic, evaluate vectorized vvsinf, and linear-merge
+    // 2. Accumulate phase per harmonic with random initial phase for h >= 1 (matches OpenUtau SineGen,
+    //    breaking coherent sawtooth/buzzing impulse trains that cause metallic vocal timbre!)
     for (int h = 0; h < n_harm; ++h) {
         const float mult = static_cast<float>(h + 1);
         const float w_h = (static_cast<size_t>(h) < cfg.linear_weight.size())
                               ? cfg.linear_weight[static_cast<size_t>(h)]
                               : (1.0f / static_cast<float>(n_harm));
-        double acc = 0.0;
+        double acc = (h == 0) ? 0.0 : uni01(rng);
         for (int i = 0; i < n_samples; ++i) {
-            acc += static_cast<double>(f0_up[static_cast<size_t>(i)] * mult * inv_sr);
+            const float f0_i = std::min(f0_up[static_cast<size_t>(i)], cfg.max_f0_hz);
+            acc += static_cast<double>(f0_i * mult * inv_sr);
             acc -= std::floor(acc);
             phase_buf[static_cast<size_t>(i)] = static_cast<float>(acc) * two_pi;
         }
@@ -71,7 +81,7 @@ inline std::vector<float> synthesize_nsf_source(
         for (int i = 0; i < n_samples; ++i) {
             const float f0_i = std::min(f0_up[static_cast<size_t>(i)], cfg.max_f0_hz);
             const bool voiced = f0_i > cfg.voiced_threshold;
-            // Anti-aliasing guard for MiniNSF / PC-NSF-HiFiGAN high soprano notes (up to D#7)
+            // Smooth 24-sample UV fade-in/out guard prevents harsh step clicks while keeping UV clean
             const bool below_nyquist = (!cfg.mini_nsf) || (f0_i * mult < cfg.sample_rate * 0.48f);
             const float n_amp = voiced ? cfg.noise_std : unvoiced_std;
             const float s_val = ((voiced && below_nyquist) ? (sin_buf[static_cast<size_t>(i)] * cfg.sine_amp) : 0.0f)

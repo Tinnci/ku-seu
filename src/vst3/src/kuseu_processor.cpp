@@ -46,7 +46,10 @@ tresult PLUGIN_API KuSeuProcessor::initialize(FUnknown* context) {
         const char* home = std::getenv("HOME");
         if (!home) return;
         const fs::path vb_dir = fs::path(home) / "Library/OpenUtau/Singers/Chiaki";
-        const fs::path voc_dir = fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t32";
+        fs::path voc_dir = fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t64";
+        if (!fs::exists(voc_dir / "model.mil")) {
+            voc_dir = fs::path(home) / "dev/ku-seu/.cache/chiaki_vocoder_t32";
+        }
         const fs::path ustx_path = fs::path(home) / "Composer/resources/OurTime_OpenUtau.ustx";
 
         if (session_->init(vb_dir, voc_dir, ustx_path)) {
