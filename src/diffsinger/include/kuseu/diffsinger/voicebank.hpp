@@ -36,6 +36,7 @@ struct VoicebankConfig {
     std::filesystem::path languages_json;
 
     int hidden_size = 384;
+    float max_depth = 1.0f;
     int sample_rate = 44100;
     int hop_size = 512;
     int num_mel_bins = 128;

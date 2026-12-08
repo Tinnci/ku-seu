@@ -20,7 +20,7 @@ struct GlobalSynthParams {
     dsp::TempoMap tempo_map{135.0};
     bool has_tempo_map = false;
     RenderQuality quality = RenderQuality::HQ;
-    OdeSolver solver = OdeSolver::Euler;
+    OdeSolver solver = OdeSolver::Midpoint;
     int diffusion_steps = 20;
     float depth = 1.0f;
     float tension_offset = 0.0f;

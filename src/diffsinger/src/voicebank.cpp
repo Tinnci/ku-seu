@@ -93,6 +93,7 @@ std::optional<VoicebankConfig> load_voicebank(const std::filesystem::path& voice
     if (auto it = ds_kv.find("languages"); it != ds_kv.end()) cfg.languages_json = voicebank_dir / it->second;
 
     cfg.hidden_size = to_int(ds_kv, "hidden_size", 384);
+    cfg.max_depth = std::clamp(to_float(ds_kv, "max_depth", 1.0f), 0.0f, 1.0f);
     cfg.sample_rate = to_int(ds_kv, "sample_rate", 44100);
     cfg.hop_size = to_int(ds_kv, "hop_size", 512);
     cfg.num_mel_bins = to_int(ds_kv, "num_mel_bins", 128);

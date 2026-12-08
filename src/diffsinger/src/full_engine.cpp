@@ -563,6 +563,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
             langs.push_back(0);
             durs.push_back(w.total_frames);
             const float hz = 440.0f * std::pow(2.0f, (w.target_midi - 69.0f) / 12.0f);
+            const float sil_b_db = std::clamp(-58.0f + params.breathiness_offset * 18.0f, -96.0f, -20.0f);
             for (int f = 0; f < w.total_frames; ++f) {
                 f0_frames.push_back(hz);
                 f0_voc.push_back(0.0f);
@@ -572,7 +573,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
                 unvoiced_frames.push_back(1);
                 allow_pitch_pred.push_back(0);
                 tension_frames.push_back(params.tension_offset);
-                breath_frames.push_back(params.breathiness_offset);
+                breath_frames.push_back(sil_b_db);
                 user_tension_offsets.push_back(params.tension_offset);
                 user_breath_offsets.push_back(params.breathiness_offset);
                 gender_frames.push_back(params.gender_offset);
@@ -604,6 +605,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
 
             const float t_val = std::clamp(note.tension + params.tension_offset + 0.45f * growl_v - 0.40f * fals_v, -1.0f, 1.0f);
             const float b_val = std::clamp(note.breathiness + params.breathiness_offset + 0.55f * fals_v + 0.65f * (1.0f - voic_v), -1.0f, 1.0f);
+            const float b_db = std::clamp(-58.0f + b_val * 18.0f, -96.0f, -20.0f);
             const float g_val = std::clamp(note.gender + params.gender_offset + (fmt_v / 12.0f) - 0.22f * fals_v, -1.0f, 1.0f);
             const float v_val = std::clamp(note.velocity * params.velocity_scale, 0.25f, 2.0f);
             const bool is_sung = (note.delivery != VocalDelivery::Spoken && note.delivery != VocalDelivery::Rap);
@@ -644,7 +646,7 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
                 unvoiced_frames.push_back(uv_flag);
                 allow_pitch_pred.push_back((is_sung && !is_sp) ? 1 : 0);
                 tension_frames.push_back(t_val);
-                breath_frames.push_back(b_val);
+                breath_frames.push_back(b_db);
                 user_tension_offsets.push_back(t_val);
                 user_breath_offsets.push_back(b_val);
                 gender_frames.push_back(g_val);
@@ -852,7 +854,8 @@ std::shared_ptr<const dsp::RenderedPhrase> FullDiffSingerEngine::synthesize_note
                 }
             }
         }
-        float depth_val = params.depth;
+        const float effective_depth = std::clamp(std::min(params.depth, vb_.max_depth), 0.05f, 1.0f);
+        float depth_val = effective_depth;
         int64_t steps_val = std::clamp(
             params.diffusion_steps > 0 ? params.diffusion_steps
                                        : AneAcousticEngine::default_steps_for_quality(params.quality),

@@ -595,7 +595,7 @@ std::string VocalSession::handle_http_request(const std::string& method,
             if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
         } else if (quality_str == "hq") {
             synth_params_.quality = diffsinger::RenderQuality::HQ;
-            synth_params_.solver = diffsinger::OdeSolver::Euler;
+            synth_params_.solver = diffsinger::OdeSolver::Midpoint;
             if (steps <= 0) steps = diffsinger::AneAcousticEngine::default_steps_for_quality(synth_params_.quality);
         }
         if (solver_str == "consistency1") synth_params_.solver = diffsinger::OdeSolver::Consistency1Step;

@@ -182,8 +182,9 @@ std::vector<float> AneAcousticEngine::sample_mel_arbitrary(
     else if (solver == OdeSolver::Consistency2Step) steps = 2;
 
     const float safe_depth = std::isfinite(depth) ? std::clamp(depth, 0.0f, 1.0f) : 1.0f;
-    const float t_start = 1.0f - safe_depth;
-    const float t_span = safe_depth;
+    // Match frontend.onnx (/diffusion/Max) which clamps t_start >= 0.4f to prevent velocity overshoot.
+    const float t_start = std::max(1.0f - safe_depth, 0.4f);
+    const float t_span = std::max(1e-4f, 1.0f - t_start);
     const float dt = t_span / static_cast<float>(steps);
 
     // Precompute time embeddings for all steps (and half/end steps for Midpoint / Heun 2-step)
