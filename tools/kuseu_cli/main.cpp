@@ -76,6 +76,7 @@ void print_usage() {
         "  phonemes preset <id> <style>              Apply preset: belting|legato|staccato|breathy|whisper|operatic\n"
         "  ustx load <path.ustx>                     Load OpenUtau .ustx project into ku-seu\n"
         "  ustx save <path.ustx>                     Save current project with phoneme overrides to .ustx\n"
+        "  midi export <path.mid>                    Export notes + lyrics as Standard MIDI (.mid) for DAW tracks\n"
         "  render [start_note] [count] [wav_out]     Synthesize via DiffSinger + Apple M6 ANE Vocoder\n");
 }
 
@@ -151,6 +152,13 @@ int main(int argc, char** argv) {
         std::string path = argv[argi++];
         if (sub == "load") return http_call(port, "POST", "/v1/ustx/load", "{\"path\":\"" + json_esc(path) + "\"}");
         if (sub == "save") return http_call(port, "POST", "/v1/ustx/save", "{\"path\":\"" + json_esc(path) + "\"}");
+    }
+    if (cmd == "midi" && argi + 1 < argc) {
+        std::string sub = argv[argi++];
+        if (sub == "export") {
+            return http_call(port, "POST", "/v1/midi/export",
+                             "{\"path\":\"" + json_esc(argv[argi++]) + "\"}");
+        }
     }
     if (cmd == "render") {
         int start = (argi < argc) ? std::atoi(argv[argi++]) : 0;

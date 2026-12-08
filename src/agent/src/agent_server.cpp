@@ -1,4 +1,5 @@
 #include "kuseu/agent/agent_server.hpp"
+#include "kuseu/dsp/midi_writer.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
 
 #include <arpa/inet.h>
@@ -304,6 +305,21 @@ std::string VocalSession::handle_http_request(const std::string& method,
         }
         revision_.fetch_add(1, std::memory_order_release);
         return std::string("{\"ok\":true,\"note\":") + note_to_json(n) + "}";
+    }
+
+    if (method == "POST" && route == "/v1/midi/export") {
+        std::string mpath = json_get_string(body, "path");
+        if (mpath.empty()) return "{\"ok\":false,\"error\":\"missing path\"}";
+        std::vector<dsp::MidiExportNote> mnotes;
+        mnotes.reserve(project_.notes.size());
+        for (const auto& n : project_.notes) {
+            mnotes.push_back({n.position_ticks, n.duration_ticks, n.midi_note, 100, n.lyric});
+        }
+        bool ok = dsp::write_midi_file(mpath, mnotes, project_.bpm,
+                                       project_.name.empty() ? "ku-seu Vocal" : project_.name);
+        if (!ok) return "{\"ok\":false,\"error\":\"failed to write midi file\"}";
+        return "{\"ok\":true,\"path\":\"" + json_escape(mpath) + "\",\"notes\":" +
+               std::to_string(mnotes.size()) + "}";
     }
 
     if (method == "POST" && route == "/v1/ustx/load") {

@@ -130,7 +130,8 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
         if (out_r) out_r[i] = 0.0f;
     }
 
-    if (session_ && data.processContext && (data.processContext->state & ProcessContext::kPlaying)) {
+    const bool daw_playing = data.processContext && (data.processContext->state & ProcessContext::kPlaying);
+    if (session_ && daw_playing) {
         const double bpm = (data.processContext->state & ProcessContext::kTempoValid && data.processContext->tempo > 0.0)
                                ? data.processContext->tempo
                                : 135.0;
@@ -140,7 +141,9 @@ tresult PLUGIN_API KuSeuProcessor::process(ProcessData& data) {
         session_->timeline().mix_into(playhead_44k, out_l, out_r, data.numSamples, gain_ * expression_);
     }
 
-    if (active_note_ >= 0 && active_vel_ > 0.0f) {
+    // Only play live sine audition monitor when DAW transport is stopped,
+    // so MIDI notes placed on the DAW track for visual display never bleed over ANE vocal playback.
+    if (!daw_playing && active_note_ >= 0 && active_vel_ > 0.0f) {
         const double midi = static_cast<double>(active_note_) + static_cast<double>(pitch_shift_);
         const double freq = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
         const double inc = 2.0 * 3.14159265358979323846 * freq / sample_rate_;

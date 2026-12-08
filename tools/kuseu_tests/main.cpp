@@ -2,6 +2,7 @@
 #include "kuseu/diffsinger/ane_acoustic.hpp"
 #include "kuseu/diffsinger/full_engine.hpp"
 #include "kuseu/diffsinger/ustx.hpp"
+#include "kuseu/dsp/midi_writer.hpp"
 #include "kuseu/dsp/wav_writer.hpp"
 
 #include <cassert>
@@ -88,6 +89,20 @@ static int run_portable_unit_tests() {
         KUSEU_CHECK(r_notes.find("\"notes\"") != std::string::npos, "GET /v1/notes returns notes JSON");
         srv.stop();
         std::printf("[PASS] U3. AgentHttpServer Lifecycle & JSON API Routing\n");
+    }
+
+    // U4. Standard MIDI File (.mid with Lyric Meta Events) export
+    {
+        std::vector<kuseu::dsp::MidiExportNote> mnotes = {
+            {0, 480, 61, 100, "Some"},
+            {480, 480, 63, 100, "thing"},
+        };
+        const fs::path tmp_mid = fs::temp_directory_path() / "kuseu_ci_unit_vocal.mid";
+        KUSEU_CHECK(kuseu::dsp::write_midi_file(tmp_mid, mnotes, 135.0, "ku-seu Unit"), "write Standard MIDI file");
+        KUSEU_CHECK(fs::exists(tmp_mid) && fs::file_size(tmp_mid) > 40, "MIDI file non-empty");
+        std::error_code ec;
+        fs::remove(tmp_mid, ec);
+        std::printf("[PASS] U4. Standard MIDI (.mid + Lyric Meta) Export\n");
     }
 
     std::printf("\n=== ALL ku-seu PORTABLE UNIT TESTS PASSED 100%% ===\n");
