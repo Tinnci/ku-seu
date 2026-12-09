@@ -350,8 +350,31 @@ static int run_portable_unit_tests() {
             KUSEU_CHECK(m_shd.lit_count > 0 && m_shd.shadow_count > 0, "both lit and shadow nodes active");
             KUSEU_CHECK(TimbreSpaceEngine::cosine_similarity(m_lit.embedding, m_shd.embedding) < 0.999f,
                         "shadow subtraction shifts embedding direction");
-            std::printf("[PASS] U12. Timbre Space (40 CAM++ presets, Lit=%d/Shadow=%d, Voice Code=%s)\n",
-                        m_shd.lit_count, m_shd.shadow_count, code.c_str());
+
+            // Verify 4-cluster semantic partitioning, collision-free map layout & cross-cluster pinning
+            int ccounts[4] = {0, 0, 0, 0};
+            for (const auto& pr : ts.presets()) {
+                KUSEU_CHECK(pr.cluster_id >= 0 && pr.cluster_id < 4, "valid cluster_id in 0..3");
+                ccounts[pr.cluster_id]++;
+            }
+            KUSEU_CHECK(ccounts[0] > 0 && ccounts[1] > 0 && ccounts[2] > 0 && ccounts[3] > 0,
+                        "all 4 semantic clusters populated across 40 presets");
+            auto def_pins = ts.default_pinned_indices(4);
+            KUSEU_CHECK(def_pins.size() == 4, "default_pinned_indices returns 4 cross-cluster voices");
+            auto m_pin = ts.eval_morph_pinned(0.0f, 0.0f, def_pins, 0.58f, 0.50f);
+            KUSEU_CHECK(m_pin.nodes.size() == 48 && m_pin.lit_count > 0,
+                        "eval_morph_pinned evaluates 4 pinned 12-node curves");
+            float min_map_d = 1e9f;
+            for (size_t i = 0; i < ts.presets().size(); ++i) {
+                for (size_t j = i + 1; j < ts.presets().size(); ++j) {
+                    min_map_d = std::min(min_map_d,
+                        std::hypot(ts.presets()[i].map_x - ts.presets()[j].map_x,
+                                   ts.presets()[i].map_y - ts.presets()[j].map_y));
+                }
+            }
+            KUSEU_CHECK(min_map_d >= 0.08f, "MAP (40) galaxy stars are collision-free");
+            std::printf("[PASS] U12. Timbre Space (40 CAM++ presets, 4 clusters=[%d,%d,%d,%d], min_d=%.3f, Voice Code=%s)\n",
+                        ccounts[0], ccounts[1], ccounts[2], ccounts[3], min_map_d, code.c_str());
         } else {
             std::printf("[PASS] U12. Timbre Space Voice Code (%s, CRC8 verified)\n", code.c_str());
         }

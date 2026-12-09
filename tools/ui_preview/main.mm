@@ -17,6 +17,8 @@ int main(int argc, const char** argv) {
         } else if (std::strcmp(argv[i], "--view") == 0) {
             if (std::strcmp(argv[i + 1], "timbre") == 0) view_mode = 1;
             else if (std::strcmp(argv[i + 1], "palette") == 0) view_mode = 2;
+            else if (std::strcmp(argv[i + 1], "map") == 0) view_mode = 3;
+            else if (std::strcmp(argv[i + 1], "drawer") == 0) view_mode = 4;
         }
     }
     @autoreleasepool {

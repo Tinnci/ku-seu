@@ -89,16 +89,16 @@ vertex BgOut vs_timbre_bg(uint vid [[vertex_id]]) {
 
 fragment float4 fs_timbre_bg(BgOut in [[stage_in]]) {
     float2 uv = in.uv;
-    // Matte studio charcoal base (#1E2027)
-    float3 col = float3(0.118, 0.125, 0.152);
-    // Subtle volumetric stage-spotlight beams (Vocoflex atmospheric aesthetic)
-    float b1 = exp(-pow((uv.x * 0.85 - uv.y * 0.55 - 0.10) * 3.2, 2.0)) * 0.055;
-    float b2 = exp(-pow((uv.x * 0.70 + uv.y * 0.65 - 0.88) * 3.6, 2.0)) * 0.045;
-    float glow = exp(-dot(uv - float2(0.45, 0.48), uv - float2(0.45, 0.48)) * 3.8) * 0.050;
-    float vig = 1.0 - dot((uv - 0.5) * 1.15, (uv - 0.5) * 1.15) * 0.42;
-    col = (col + float3(b1 * 0.90, b1 * 0.95, b1 * 1.08)
-               + float3(b2 * 1.05, b2 * 0.95, b2 * 0.90)
-               + float3(glow * 0.85, glow * 0.92, glow * 1.05)) * clamp(vig, 0.65, 1.05);
+    // Deep studio obsidian base (#0E1015) so luminous curves & cluster clouds pop cleanly
+    float3 col = float3(0.055, 0.063, 0.082);
+    // Subtle volumetric stage-spotlight beams
+    float b1 = exp(-pow((uv.x * 0.85 - uv.y * 0.55 - 0.10) * 3.2, 2.0)) * 0.042;
+    float b2 = exp(-pow((uv.x * 0.70 + uv.y * 0.65 - 0.88) * 3.6, 2.0)) * 0.036;
+    float glow = exp(-dot(uv - float2(0.50, 0.48), uv - float2(0.50, 0.48)) * 3.6) * 0.045;
+    float vig = 1.0 - dot((uv - 0.5) * 1.18, (uv - 0.5) * 1.18) * 0.48;
+    col = (col + float3(b1 * 0.85, b1 * 0.95, b1 * 1.12)
+               + float3(b2 * 1.05, b2 * 0.92, b2 * 0.90)
+               + float3(glow * 0.82, glow * 0.92, glow * 1.08)) * clamp(vig, 0.60, 1.05);
     return float4(col, 1.0);
 }
 
@@ -367,11 +367,19 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     std::vector<StudioSnapshot> _undoStack;
     std::vector<StudioSnapshot> _redoStack;
 
-    // 2D Timbre Space real 40-preset bank, Light/Shadow arithmetic & Voice Palette
+    // 2D Timbre Space real 40-preset bank, Overview+Detail (MAP | STAGE), Voice Drawer & Palette
     kuseu::diffsinger::TimbreSpaceEngine _timbreEngine;
     kuseu::diffsinger::TimbreMorphResult _lastMorph;
     kuseu::diffsinger::VoicePaletteParams _paletteParams;
     int _timbrePage;
+    int _timbreSubMode; // 0 = STAGE (Focus Morph), 1 = MAP (40-Voice Cluster Galaxy Overview)
+    bool _showVoiceDrawer;
+    int _drawerClusterFilter; // -1 = ALL, 0 = BRIGHT, 1 = BELT, 2 = BREATHY, 3 = DEEP
+    float _drawerScrollY;
+    std::vector<int> _pinnedVoices;
+    float _formantShiftNorm; // 0.5 = 0.0 st, [0..1] -> [-12..+12] st
+    bool _draggingTimbreFormant;
+    int _hoveredPresetIdx;
     bool _shadowSubtract;
     bool _showPalette;
     bool _draggingPaletteXY;
@@ -445,6 +453,13 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         _draggingTimbrePitch = false;
         _realtimeMode = true;
         _timbrePage = 0;
+        _timbreSubMode = 0;
+        _showVoiceDrawer = false;
+        _drawerClusterFilter = -1;
+        _drawerScrollY = 0.0f;
+        _formantShiftNorm = 0.50f;
+        _draggingTimbreFormant = false;
+        _hoveredPresetIdx = -1;
         _shadowSubtract = true;
         _showPalette = false;
         _draggingPaletteXY = false;
@@ -455,6 +470,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         _trackingArea = nil;
         if (auto bp = kuseu::diffsinger::TimbreSpaceEngine::find_default_bank_path(); !bp.empty()) {
             _timbreEngine.load_bank(bp);
+            _pinnedVoices = _timbreEngine.default_pinned_indices(4);
         }
 
         const size_t nPts = kMaxBeats * kExprResolution;
@@ -1486,23 +1502,105 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
 - (void)setViewMode:(int)mode {
     if (mode == 2) {
         _viewMode = 1;
+        _timbreSubMode = 0;
+        _showVoiceDrawer = false;
         _showPalette = true;
+    } else if (mode == 3) {
+        _viewMode = 1;
+        _timbreSubMode = 1; // MAP (40) Galaxy Overview
+        _showVoiceDrawer = false;
+        _showPalette = false;
+    } else if (mode == 4) {
+        _viewMode = 1;
+        _timbreSubMode = 0; // STAGE + Collapsible Left Voice Drawer
+        _showVoiceDrawer = true;
+        _showPalette = false;
     } else {
         _viewMode = (mode != 0) ? 1 : 0;
-        if (mode == 1) _showPalette = false;
+        if (mode == 1) {
+            _timbreSubMode = 0;
+            _showVoiceDrawer = false;
+            _showPalette = false;
+        }
     }
     [self renderFrame];
 }
 
+- (bool)isPresetPinned:(int)idx {
+    return std::find(_pinnedVoices.begin(), _pinnedVoices.end(), idx) != _pinnedVoices.end();
+}
+
+- (void)togglePinPreset:(int)idx {
+    if (idx < 0 || static_cast<size_t>(idx) >= _timbreEngine.presets().size()) return;
+    auto it = std::find(_pinnedVoices.begin(), _pinnedVoices.end(), idx);
+    if (it != _pinnedVoices.end()) {
+        if (_pinnedVoices.size() > 1) {
+            _pinnedVoices.erase(it);
+        } else {
+            _statusBanner = "At least 1 voice must remain pinned on the Timbre Stage";
+        }
+    } else {
+        if (_pinnedVoices.size() >= 8) {
+            _pinnedVoices.erase(_pinnedVoices.begin());
+        }
+        _pinnedVoices.push_back(idx);
+    }
+    [self updateTimbreMorphFromCursor];
+}
+
+- (std::vector<int>)drawerFilteredPresets {
+    std::vector<int> pinnedList, otherList;
+    const auto& presets = _timbreEngine.presets();
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (_drawerClusterFilter < 0 || presets[i].cluster_id == _drawerClusterFilter) {
+            if ([self isPresetPinned:static_cast<int>(i)]) pinnedList.push_back(static_cast<int>(i));
+            else otherList.push_back(static_cast<int>(i));
+        }
+    }
+    pinnedList.insert(pinnedList.end(), otherList.begin(), otherList.end());
+    return pinnedList;
+}
+
+- (void)syncFormantToSession:(float)norm {
+    _formantShiftNorm = std::clamp(norm, 0.0f, 1.0f);
+    const float st = (_formantShiftNorm - 0.5f) * 24.0f;
+    if (_session) {
+        _session->handle_http_request("POST", "/v1/params",
+            "{\"formant_shift\":" + std::to_string(st) + "}");
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "Formant Shift -> %+.1f st (Auto-Rendering ANE...)", st);
+    _statusBanner = buf;
+}
+
+- (void)timbreStageMetricsW:(float)W H:(float)H
+                         cx:(float&)cx cy:(float&)cy sx:(float&)sx sy:(float&)sy
+                faderPitchX:(float&)fpX faderFormantX:(float&)ffX {
+    const float drawerW = _showVoiceDrawer ? 248.0f : 0.0f;
+    fpX = drawerW + 32.0f;
+    ffX = drawerW + 72.0f;
+    const float leftClear = drawerW + 106.0f;
+    const float rightClear = _showPalette ? 256.0f : 28.0f;
+    const float availW = std::max(260.0f, W - leftClear - rightClear);
+    const float availH = std::max(240.0f, H - 78.0f);
+    cx = leftClear + availW * 0.50f;
+    cy = 46.0f + availH * 0.50f;
+    sx = availW * 0.40f;
+    sy = availH * 0.39f;
+}
+
 - (void)updateTimbreMorphFromCursor {
     if (_timbreEngine.loaded()) {
-        // Canvas active area: x in [0.16..0.86] -> [-1..1], y in [0.14..0.86] -> [-1..1]
+        if (_pinnedVoices.empty()) {
+            _pinnedVoices = _timbreEngine.default_pinned_indices(4);
+        }
         float nx = std::clamp((_timbreCursorX - 0.50f) / 0.34f, -1.0f, 1.0f);
         float ny = std::clamp((_timbreCursorY - 0.50f) / 0.34f, -1.0f, 1.0f);
-        _lastMorph = _timbreEngine.eval_morph(nx, ny, _timbrePage, 5, 0.58f, _shadowSubtract ? 0.50f : 0.0f);
+        _lastMorph = _timbreEngine.eval_morph_pinned(nx, ny, _pinnedVoices, 0.58f, _shadowSubtract ? 0.50f : 0.0f);
         [self syncMacroToVst:0 value:_lastMorph.out_tension];
         [self syncMacroToVst:1 value:_lastMorph.out_breath];
-        _statusBanner = "Timbre Space: " + std::to_string(_lastMorph.lit_count) + " lit / "
+        _statusBanner = "Timbre Space (" + std::to_string(_pinnedVoices.size()) + " pinned): "
+                      + std::to_string(_lastMorph.lit_count) + " lit / "
                       + std::to_string(_lastMorph.shadow_count) + " shadow · Belt "
                       + std::to_string(static_cast<int>(_lastMorph.out_tension * 100.0f)) + "% · Breath "
                       + std::to_string(static_cast<int>(_lastMorph.out_breath * 100.0f)) + "%";
@@ -1540,18 +1638,25 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         if (pt.x >= 518.0f && pt.x <= 576.0f) { _viewMode = 1; [self renderFrame]; return; }
     }
 
-    // Vocoflex-style 2D Timbre Space interactive hit-testing
+    // Vocoflex-style 2D Timbre Space interactive hit-testing (Overview MAP + STAGE + Voice Drawer)
     if (_viewMode == 1) {
-        // Header Preset Bank cycle pill (x = 222..338)
-        if (pt.y >= 10.0f && pt.y <= 36.0f && pt.x >= 222.0f && pt.x <= 338.0f) {
-            _timbrePage = (_timbrePage + 1) % std::max(1, _timbreEngine.num_pages(5));
-            [self updateTimbreMorphFromCursor];
+        // Header: Left Voice Drawer toggle pill [● VOICES N/40] (x = 122..234)
+        if (pt.y >= 10.0f && pt.y <= 36.0f && pt.x >= 122.0f && pt.x <= 234.0f) {
+            _showVoiceDrawer = !_showVoiceDrawer;
+            [self renderFrame];
+            return;
+        }
+        // Header: Sub-mode segmented switcher [MAP (40) | STAGE] (x = 244..382)
+        if (pt.y >= 10.0f && pt.y <= 36.0f && pt.x >= 244.0f && pt.x <= 382.0f) {
+            _timbreSubMode = (pt.x < 313.0f) ? 1 : 0;
+            if (_timbreSubMode == 1) _showPalette = false;
             [self renderFrame];
             return;
         }
         // Header Voice Palette toggle pill (x = 590..678)
         if (pt.y >= 10.0f && pt.y <= 36.0f && pt.x >= 590.0f && pt.x <= 678.0f) {
             _showPalette = !_showPalette;
+            if (_showPalette) _timbreSubMode = 0;
             [self renderFrame];
             return;
         }
@@ -1567,14 +1672,107 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
             [self renderFrame];
             return;
         }
-        // Header Voice Hub menu
-        if (pt.y < headerH && pt.x >= 12.0f && pt.x < 216.0f) {
+        // Header Voice Hub menu (KU-SEU wordmark)
+        if (pt.y < headerH && pt.x >= 12.0f && pt.x < 120.0f) {
             [self showVoiceHubMenuAtPoint:NSMakePoint(48.0f, headerH)];
             return;
         }
-        // Floating Voice Palette panel hit-testing (right side: x = W-248 .. W-20, y = 58 .. 328)
+
+        // Collapsible Left Voice Library Drawer hit-testing (x = 0..248, y = 46..H-32)
+        if (_showVoiceDrawer && pt.x >= 0.0f && pt.x <= 248.0f && pt.y >= 46.0f && pt.y <= H - 32.0f) {
+            // Top action row (y = 54..80): [+ IMPORT WAV] (10..116), [+ PALETTE] (122..210), [<] (216..238)
+            if (pt.y >= 54.0f && pt.y <= 80.0f) {
+                if (pt.x >= 10.0f && pt.x <= 116.0f) {
+                    [self onCloneReferenceVoice:nil];
+                    return;
+                }
+                if (pt.x >= 122.0f && pt.x <= 210.0f) {
+                    _showPalette = !_showPalette;
+                    if (_showPalette) _timbreSubMode = 0;
+                    [self renderFrame];
+                    return;
+                }
+                if (pt.x >= 216.0f && pt.x <= 240.0f) {
+                    _showVoiceDrawer = false;
+                    [self renderFrame];
+                    return;
+                }
+            }
+            // Cluster filter chips row (y = 88..110): ALL, BRI, BELT, BRTH, DEEP
+            if (pt.y >= 88.0f && pt.y <= 110.0f && pt.x >= 10.0f && pt.x <= 238.0f) {
+                int slot = std::clamp(static_cast<int>((pt.x - 10.0f) / 45.6f), 0, 4);
+                _drawerClusterFilter = (slot == 0) ? -1 : (slot - 1);
+                _drawerScrollY = 0.0f;
+                [self renderFrame];
+                return;
+            }
+            // Scrollable Voice Cards (y = 118..H-38)
+            if (pt.y >= 118.0f && pt.y <= H - 36.0f) {
+                auto filtered = [self drawerFilteredPresets];
+                const float cardH = 44.0f, cardGap = 5.0f;
+                const float relY = static_cast<float>(pt.y) - 118.0f + _drawerScrollY;
+                int row = static_cast<int>(relY / (cardH + cardGap));
+                if (row >= 0 && static_cast<size_t>(row) < filtered.size()) {
+                    [self togglePinPreset:filtered[static_cast<size_t>(row)]];
+                    [self renderFrame];
+                    return;
+                }
+            }
+            return;
+        }
+
+        // MAP (40) Galaxy Overview hit-testing
+        if (_timbreSubMode == 1) {
+            const float stageX0 = _showVoiceDrawer ? 248.0f : 0.0f;
+            const float stageW = W - stageX0;
+            const float stageCX = stageX0 + stageW * 0.50f;
+            const float stageCY = 46.0f + (H - 78.0f) * 0.46f;
+            const float mapSX = stageW * 0.43f;
+            const float mapSY = (H - 78.0f) * 0.41f;
+
+            // Bottom-center floating dock (w = 340, h = 42, y = H - 86)
+            const float dockW = 340.0f, dockH = 42.0f;
+            const float dockX = stageCX - dockW * 0.5f;
+            const float dockY = H - 86.0f;
+            if (pt.x >= dockX && pt.x <= dockX + dockW && pt.y >= dockY && pt.y <= dockY + dockH) {
+                // MORPH N VOICES -> button (dockX + 128 .. dockX + 266)
+                if (pt.x >= dockX + 126.0f && pt.x <= dockX + 268.0f) {
+                    _timbreSubMode = 0;
+                    [self updateTimbreMorphFromCursor];
+                    [self renderFrame];
+                    return;
+                }
+                // + WAV button (dockX + 272 .. dockX + 332)
+                if (pt.x >= dockX + 270.0f && pt.x <= dockX + 334.0f) {
+                    [self onCloneReferenceVoice:nil];
+                    return;
+                }
+                return;
+            }
+
+            // Click nearest voice star (within 20px) to pin/unpin
+            const auto& presets = _timbreEngine.presets();
+            int bestIdx = -1;
+            float bestDist = 22.0f;
+            for (size_t i = 0; i < presets.size(); ++i) {
+                float sx = stageCX + presets[i].map_x * mapSX;
+                float sy = stageCY + presets[i].map_y * mapSY;
+                float d = std::hypot(static_cast<float>(pt.x) - sx, static_cast<float>(pt.y) - sy);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestIdx = static_cast<int>(i);
+                }
+            }
+            if (bestIdx >= 0) {
+                [self togglePinPreset:bestIdx];
+                [self renderFrame];
+            }
+            return;
+        }
+
+        // Floating Voice Palette panel hit-testing (right side: x = W-248 .. W-20, y = 58 .. 334)
         if (_showPalette) {
-            const float px = W - 248.0f, py = 58.0f, pw = 228.0f, ph = 270.0f;
+            const float px = W - 248.0f, py = 58.0f, pw = 228.0f, ph = 276.0f;
             if (pt.x >= px && pt.x <= px + pw && pt.y >= py && pt.y <= py + ph) {
                 // 2D Gender/Weight pad (px+14..px+214, py+34..py+164)
                 if (pt.x >= px + 14.0f && pt.x <= px + 214.0f && pt.y >= py + 34.0f && pt.y <= py + 164.0f) {
@@ -1589,8 +1787,8 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                     [self renderFrame];
                     return;
                 }
-                // Hue bar (px+14..px+214, py+184..py+204)
-                if (pt.x >= px + 14.0f && pt.x <= px + 214.0f && pt.y >= py + 180.0f && pt.y <= py + 208.0f) {
+                // Hue bar (px+14..px+214, py+180..py+206)
+                if (pt.x >= px + 14.0f && pt.x <= px + 214.0f && pt.y >= py + 180.0f && pt.y <= py + 206.0f) {
                     _draggingPaletteHue = true;
                     _paletteParams.hue = std::clamp((static_cast<float>(pt.x) - (px + 14.0f)) / 200.0f, 0.0f, 1.0f);
                     auto emb = _timbreEngine.synthesize_palette_embedding(_paletteParams);
@@ -1601,39 +1799,80 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                     [self renderFrame];
                     return;
                 }
-                // Copy Voice Code button (py+222..py+252)
-                if (pt.y >= py + 220.0f && pt.y <= py + 256.0f) {
-                    std::string code = kuseu::diffsinger::TimbreSpaceEngine::encode_voice_code(_paletteParams);
-                    NSPasteboard* pb = [NSPasteboard generalPasteboard];
-                    [pb clearContents];
-                    [pb setString:[NSString stringWithUTF8String:code.c_str()] forType:NSPasteboardTypeString];
-                    _statusBanner = "Copied Voice Code [" + code + "] to clipboard!";
+                // COPY / PASTE Voice Code buttons (y = py+242..py+268, or code bar y = py+216..py+240)
+                if (pt.y >= py + 216.0f && pt.y <= py + 268.0f) {
+                    if (pt.x >= px + 116.0f && pt.y >= py + 242.0f) {
+                        // PASTE Voice Code from clipboard
+                        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+                        NSString* clip = [pb stringForType:NSPasteboardTypeString];
+                        if (clip && clip.length > 0) {
+                            auto dec = kuseu::diffsinger::TimbreSpaceEngine::decode_voice_code([clip UTF8String]);
+                            if (dec) {
+                                _paletteParams = *dec;
+                                auto emb = _timbreEngine.synthesize_palette_embedding(_paletteParams);
+                                auto [cx, cy] = _timbreEngine.project_2d(emb);
+                                _timbreCursorX = std::clamp(0.50f + cx * 0.34f, 0.16f, 0.84f);
+                                _timbreCursorY = std::clamp(0.50f + cy * 0.34f, 0.16f, 0.84f);
+                                [self updateTimbreMorphFromCursor];
+                                _statusBanner = "Pasted & applied Voice Code [" + std::string([clip UTF8String]) + "]";
+                            } else {
+                                _statusBanner = "Clipboard does not contain a valid KSV1 Voice Code";
+                            }
+                        } else {
+                            _statusBanner = "Clipboard is empty — copy a KSV1 Voice Code first";
+                        }
+                    } else {
+                        std::string code = kuseu::diffsinger::TimbreSpaceEngine::encode_voice_code(_paletteParams);
+                        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+                        [pb clearContents];
+                        [pb setString:[NSString stringWithUTF8String:code.c_str()] forType:NSPasteboardTypeString];
+                        _statusBanner = "Copied Voice Code [" + code + "] to clipboard!";
+                    }
                     [self renderFrame];
                     return;
                 }
                 return;
             }
         }
-        // Shadow subtraction toggle pill under left fader
-        if (pt.x >= 14.0f && pt.x <= 92.0f && pt.y >= H * 0.74f && pt.y <= H * 0.82f) {
+
+        // STAGE mode faders & canvas
+        float stageCX, stageCY, canvasSX, canvasSY, fpX, ffX;
+        [self timbreStageMetricsW:W H:H cx:stageCX cy:stageCY sx:canvasSX sy:canvasSY faderPitchX:fpX faderFormantX:ffX];
+        const float sy0 = H * 0.28f;
+        const float sy1 = H * 0.68f;
+        const float shdX = fpX - 18.0f;
+        const float shdY = sy1 + 32.0f;
+
+        // Shadow subtraction toggle pill under dual faders
+        if (pt.x >= shdX && pt.x <= shdX + 86.0f && pt.y >= shdY && pt.y <= shdY + 26.0f) {
             _shadowSubtract = !_shadowSubtract;
             [self updateTimbreMorphFromCursor];
             [self renderFrame];
             return;
         }
-        // Left vertical Pitch/Formant slider (x = 34..72, y = H*0.32 .. H*0.72)
-        if (pt.x >= 30.0f && pt.x <= 76.0f && pt.y >= H * 0.28f && pt.y <= H * 0.73f) {
+        // Dual Vertical Fader 1: PITCH
+        if (std::fabs(static_cast<float>(pt.x) - fpX) <= 18.0f && pt.y >= sy0 - 10.0f && pt.y <= sy1 + 10.0f) {
             _draggingTimbrePitch = true;
-            float norm = 1.0f - (static_cast<float>(pt.y) - H * 0.32f) / (H * 0.38f);
+            float norm = 1.0f - (static_cast<float>(pt.y) - sy0) / (sy1 - sy0);
             [self syncMacroToVst:3 value:std::clamp(norm, 0.0f, 1.0f)];
             [self renderFrame];
             return;
         }
-        // Drag 2D Timbre Morph Cursor anywhere on canvas
-        if (pt.y >= headerH) {
+        // Dual Vertical Fader 2: FORMANT
+        if (std::fabs(static_cast<float>(pt.x) - ffX) <= 18.0f && pt.y >= sy0 - 10.0f && pt.y <= sy1 + 10.0f) {
+            _draggingTimbreFormant = true;
+            float norm = 1.0f - (static_cast<float>(pt.y) - sy0) / (sy1 - sy0);
+            [self syncFormantToSession:norm];
+            [self renderFrame];
+            return;
+        }
+        // Drag 2D Timbre Morph Cursor anywhere on active STAGE canvas
+        if (pt.y >= headerH && pt.y <= H - 32.0f) {
             _draggingTimbreCursor = true;
-            _timbreCursorX = std::clamp(static_cast<float>(pt.x) / W, 0.14f, 0.90f);
-            _timbreCursorY = std::clamp(static_cast<float>(pt.y) / H, 0.14f, 0.88f);
+            float nx = std::clamp((static_cast<float>(pt.x) - stageCX) / std::max(1.0f, canvasSX), -1.0f, 1.0f);
+            float ny = std::clamp((static_cast<float>(pt.y) - stageCY) / std::max(1.0f, canvasSY), -1.0f, 1.0f);
+            _timbreCursorX = 0.50f + nx * 0.34f;
+            _timbreCursorY = 0.50f + ny * 0.34f;
             [self updateTimbreMorphFromCursor];
             [self renderFrame];
             return;
@@ -1936,15 +2175,27 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         return;
     }
     if (_draggingTimbreCursor) {
-        _timbreCursorX = std::clamp(static_cast<float>(pt.x) / W, 0.14f, 0.90f);
-        _timbreCursorY = std::clamp(static_cast<float>(pt.y) / H, 0.14f, 0.88f);
+        float stageCX, stageCY, canvasSX, canvasSY, fpX, ffX;
+        [self timbreStageMetricsW:W H:H cx:stageCX cy:stageCY sx:canvasSX sy:canvasSY faderPitchX:fpX faderFormantX:ffX];
+        float nx = std::clamp((static_cast<float>(pt.x) - stageCX) / std::max(1.0f, canvasSX), -1.0f, 1.0f);
+        float ny = std::clamp((static_cast<float>(pt.y) - stageCY) / std::max(1.0f, canvasSY), -1.0f, 1.0f);
+        _timbreCursorX = 0.50f + nx * 0.34f;
+        _timbreCursorY = 0.50f + ny * 0.34f;
         [self updateTimbreMorphFromCursor];
         [self renderFrame];
         return;
     }
     if (_draggingTimbrePitch) {
-        float norm = 1.0f - (static_cast<float>(pt.y) - H * 0.32f) / (H * 0.40f);
+        const float sy0 = H * 0.28f, sy1 = H * 0.68f;
+        float norm = 1.0f - (static_cast<float>(pt.y) - sy0) / (sy1 - sy0);
         [self syncMacroToVst:3 value:std::clamp(norm, 0.0f, 1.0f)];
+        [self renderFrame];
+        return;
+    }
+    if (_draggingTimbreFormant) {
+        const float sy0 = H * 0.28f, sy1 = H * 0.68f;
+        float norm = 1.0f - (static_cast<float>(pt.y) - sy0) / (sy1 - sy0);
+        [self syncFormantToSession:norm];
         [self renderFrame];
         return;
     }
@@ -2037,7 +2288,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         }
         _statusBanner = "Note updated (Auto-Rendering ANE...)";
         [self scheduleAutoRenderAroundNote:_selectedNote];
-    } else if (_draggingLane || _draggingPitch || _draggingTimbreCursor || _draggingTimbrePitch || _draggingPaletteXY || _draggingPaletteHue) {
+    } else if (_draggingLane || _draggingPitch || _draggingTimbreCursor || _draggingTimbrePitch || _draggingTimbreFormant || _draggingPaletteXY || _draggingPaletteHue) {
         [self scheduleAutoRenderAroundNote:std::max(0, _selectedNote)];
     }
     const bool needsClearRedraw = (_draggingPhonemeSep >= 0);
@@ -2049,6 +2300,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     _noteDragMoved = false;
     _draggingTimbreCursor = false;
     _draggingTimbrePitch = false;
+    _draggingTimbreFormant = false;
     _draggingPaletteXY = false;
     _draggingPaletteHue = false;
     if (needsClearRedraw) {
@@ -2057,6 +2309,19 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
 }
 
 - (void)scrollWheel:(NSEvent*)event {
+    if (_viewMode == 1 && _showVoiceDrawer) {
+        NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+        if (pt.x <= 248.0f) {
+            auto filtered = [self drawerFilteredPresets];
+            const float H = static_cast<float>(self.bounds.size.height);
+            const float listH = std::max(80.0f, H - 156.0f);
+            const float contentH = static_cast<float>(filtered.size()) * 49.0f;
+            const float maxScroll = std::max(0.0f, contentH - listH);
+            _drawerScrollY = std::clamp(_drawerScrollY - static_cast<float>(event.scrollingDeltaY) * 1.4f, 0.0f, maxScroll);
+            [self renderFrame];
+            return;
+        }
+    }
     if (event.modifierFlags & NSEventModifierFlagOption) {
         _pxPerBeat = std::clamp(_pxPerBeat + static_cast<float>(event.scrollingDeltaY) * 1.5f, 28.0f, 140.0f);
     } else {
@@ -2101,9 +2366,46 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     int zone = 0;
 
     if (_viewMode == 1) {
-        if (pt.y <= headerH) zone = 100 + static_cast<int>(pt.x / 20.0f);
-        else if (pt.x >= 10.0f && pt.x <= 96.0f && pt.y >= H * 0.74f && pt.y <= H * 0.82f) zone = 200;
-        else if (_showPalette && pt.x >= W - 248.0f && pt.x <= W - 20.0f && pt.y >= 58.0f && pt.y <= 328.0f) zone = 201;
+        int prevHoverPreset = _hoveredPresetIdx;
+        _hoveredPresetIdx = -1;
+        if (pt.y <= headerH) {
+            zone = 100 + static_cast<int>(pt.x / 20.0f);
+        } else if (_showVoiceDrawer && pt.x <= 248.0f) {
+            zone = 210 + static_cast<int>(pt.y / 24.0f);
+        } else if (_timbreSubMode == 1) {
+            const float stageX0 = _showVoiceDrawer ? 248.0f : 0.0f;
+            const float stageW = W - stageX0;
+            const float stageCX = stageX0 + stageW * 0.50f;
+            const float stageCY = 46.0f + (H - 78.0f) * 0.46f;
+            const float mapSX = stageW * 0.43f;
+            const float mapSY = (H - 78.0f) * 0.41f;
+            const auto& presets = _timbreEngine.presets();
+            float bestD = 20.0f;
+            for (size_t i = 0; i < presets.size(); ++i) {
+                float sx = stageCX + presets[i].map_x * mapSX;
+                float sy = stageCY + presets[i].map_y * mapSY;
+                float d = std::hypot(static_cast<float>(pt.x) - sx, static_cast<float>(pt.y) - sy);
+                if (d < bestD) { bestD = d; _hoveredPresetIdx = static_cast<int>(i); }
+            }
+            if (_hoveredPresetIdx >= 0) zone = 500 + _hoveredPresetIdx;
+            else if (pt.y >= H - 92.0f && pt.y <= H - 38.0f) zone = 205;
+        } else {
+            float stageCX, stageCY, canvasSX, canvasSY, fpX, ffX;
+            [self timbreStageMetricsW:W H:H cx:stageCX cy:stageCY sx:canvasSX sy:canvasSY faderPitchX:fpX faderFormantX:ffX];
+            if (_showPalette && pt.x >= W - 248.0f && pt.x <= W - 20.0f && pt.y >= 58.0f && pt.y <= 334.0f) {
+                zone = 201;
+            } else {
+                float bestD = 18.0f;
+                for (const auto& ev : _lastMorph.nodes) {
+                    float sx = stageCX + ev.x * canvasSX;
+                    float sy = stageCY + ev.y * canvasSY;
+                    float d = std::hypot(static_cast<float>(pt.x) - sx, static_cast<float>(pt.y) - sy);
+                    if (d < bestD) { bestD = d; _hoveredPresetIdx = ev.preset_idx; }
+                }
+                if (_hoveredPresetIdx >= 0) zone = 500 + _hoveredPresetIdx;
+            }
+        }
+        if (prevHoverPreset != _hoveredPresetIdx) zone = 900 + _hoveredPresetIdx;
     } else {
         const float rulerH = 20.0f;
         const float gridTop = headerH + subBarH + rulerH;
@@ -2372,156 +2674,458 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         overlayVerts.push_back({x1, y0, r, g, b, a}); overlayVerts.push_back({x1, y1, r, g, b, a}); overlayVerts.push_back({x0, y1, r, g, b, a});
     };
 
-    // Real 40-preset Timbre Bank curves + Signed Light/Shadow Morphing!
-    const float mx = _timbreCursorX * W;
-    const float my = _timbreCursorY * H;
-    const float canvasCX = W * 0.50f;
-    const float canvasCY = H * 0.50f;
-    const float canvasSX = W * 0.34f;
-    const float canvasSY = H * 0.34f;
+    // =========================================================================
+    // 1. MAIN CANVAS: EITHER [MAP (40)] GALAXY OVERVIEW OR [STAGE] FOCUS MORPH
+    // =========================================================================
+    float stageCX = W * 0.50f, stageCY = H * 0.50f, canvasSX = W * 0.34f, canvasSY = H * 0.34f;
+    float fpX = 32.0f, ffX = 72.0f;
+    [self timbreStageMetricsW:W H:H cx:stageCX cy:stageCY sx:canvasSX sy:canvasSY faderPitchX:fpX faderFormantX:ffX];
 
-    struct Node { float x, y, r, g, b, lit; int arc; };
-    std::vector<Node> nodes;
-    if (_timbreEngine.loaded()) {
+    struct FloatingBadge {
+        float x, y, w, h;
+        float r, g, b;
+        std::string text;
+        bool isPinned;
+    };
+    std::vector<FloatingBadge> floatingBadges;
+    int clusterCounts[4] = {0, 0, 0, 0};
+    for (const auto& pr : _timbreEngine.presets()) {
+        if (pr.cluster_id >= 0 && pr.cluster_id < 4) clusterCounts[pr.cluster_id]++;
+    }
+
+    const float sy0 = H * 0.28f;
+    const float sy1 = H * 0.68f;
+    const float shdX = fpX - 18.0f;
+    const float shdY = sy1 + 32.0f;
+
+    if (_timbreSubMode == 1) {
+        // ---- MAP (40) CLUSTER GALAXY OVERVIEW ----
+        const float mapX0 = _showVoiceDrawer ? 248.0f : 0.0f;
+        const float mapW = W - mapX0;
+        const float mapCX = mapX0 + mapW * 0.50f;
+        const float mapCY = 46.0f + (H - 78.0f) * 0.46f;
+        const float mapSX = mapW * 0.43f;
+        const float mapSY = (H - 78.0f) * 0.41f;
+        const float minR = std::min(mapSX, mapSY);
+
+        // Faint polar coordinate rings & crosshairs
+        push_sdf_circle(mapCX, mapCY, minR * 0.34f, 0.45f, 0.58f, 0.78f, 0.10f, 0.985f);
+        push_sdf_circle(mapCX, mapCY, minR * 0.68f, 0.45f, 0.58f, 0.78f, 0.08f, 0.990f);
+        push_sdf_circle(mapCX, mapCY, minR * 1.02f, 0.45f, 0.58f, 0.78f, 0.06f, 0.993f);
+        push_seg(mapCX - mapSX * 0.96f, mapCY, mapCX + mapSX * 0.96f, mapCY, 0.9f, 0.35f, 0.45f, 0.62f, 0.14f);
+        push_seg(mapCX, mapCY - mapSY * 0.94f, mapCX, mapCY + mapSY * 0.94f, 0.9f, 0.35f, 0.45f, 0.62f, 0.14f);
+
+        // 4 Translucent Quadrant Semantic Cluster Clouds
+        static constexpr float kQCX[4] = { 0.45f,  0.45f, -0.45f, -0.45f};
+        static constexpr float kQCY[4] = {-0.38f,  0.38f, -0.38f,  0.38f};
+        for (int c = 0; c < 4; ++c) {
+            auto cc = kuseu::diffsinger::TimbrePresetCurve::cluster_color(c);
+            float qx = mapCX + kQCX[c] * mapSX;
+            float qy = mapCY + kQCY[c] * mapSY;
+            push_sdf_circle(qx, qy, minR * 0.62f, cc[0], cc[1], cc[2], 0.13f, -1.0f);
+            push_sdf_circle(qx, qy, minR * 0.34f, cc[0], cc[1], cc[2], 0.09f, -1.0f);
+        }
+
+        // Center morph hub node
+        push_sdf_circle(mapCX, mapCY, 16.0f, 0.28f, 0.74f, 0.98f, 0.16f, -1.0f);
+        push_sdf_circle(mapCX, mapCY, 5.5f, 0.85f, 0.94f, 1.0f, 0.45f, 0.68f);
+
+        // Preview lines from pinned stars -> center hub + all 40 voice stars
+        const auto& presets = _timbreEngine.presets();
+        for (size_t i = 0; i < presets.size(); ++i) {
+            const auto& pr = presets[i];
+            const bool pinned = [self isPresetPinned:static_cast<int>(i)];
+            const bool hovered = (_hoveredPresetIdx == static_cast<int>(i));
+            const float sx = mapCX + pr.map_x * mapSX;
+            const float sy = mapCY + pr.map_y * mapSY;
+            auto cc = kuseu::diffsinger::TimbrePresetCurve::cluster_color(pr.cluster_id);
+
+            if (pinned) {
+                push_seg(mapCX, mapCY, sx, sy, 1.35f, cc[0], cc[1], cc[2], 0.48f);
+            }
+            if (pinned || hovered) {
+                push_sdf_circle(sx, sy, pinned ? 20.0f : 14.0f, cc[0], cc[1], cc[2], pinned ? 0.32f : 0.22f, -1.0f);
+                push_sdf_circle(sx, sy, pinned ? 12.0f : 9.5f, cc[0], cc[1], cc[2], pinned ? 0.85f : 0.55f, 0.82f);
+                push_sdf_circle(sx, sy, pinned ? 6.8f : 5.8f,
+                                std::min(1.0f, cc[0] + 0.15f), std::min(1.0f, cc[1] + 0.15f), std::min(1.0f, cc[2] + 0.15f),
+                                0.98f, 0.0f);
+                push_sdf_circle(sx, sy, 2.8f, 0.98f, 0.99f, 1.0f, 0.92f, 0.0f);
+
+                // Floating dark-glass badge cleanly offset so it stays inside canvas
+                char bbuf[64];
+                std::snprintf(bbuf, sizeof(bbuf), "%s · %.0fHz", pr.id.c_str(), pr.f0_hz);
+                const float bw = 112.0f, bh = 20.0f;
+                float bx = (sx > mapCX + mapSX * 0.55f) ? (sx - bw - 12.0f) : (sx + 12.0f);
+                float by = std::clamp(sy - 10.0f, 54.0f, H - 116.0f);
+                bx = std::clamp(bx, mapX0 + 10.0f, W - bw - 10.0f);
+                floatingBadges.push_back({bx, by, bw, bh, cc[0], cc[1], cc[2], bbuf, pinned});
+            } else {
+                push_sdf_circle(sx, sy, 9.0f, cc[0], cc[1], cc[2], 0.12f, -1.0f);
+                push_sdf_circle(sx, sy, 4.4f, cc[0] * 0.82f, cc[1] * 0.82f, cc[2] * 0.82f, 0.72f, 0.0f);
+            }
+        }
+
+        // Draw floating glass badges in overlay layer so they sit cleanly above stars
+        for (const auto& b : floatingBadges) {
+            append_rrect(overlayRRects, W, H, b.x, b.y, b.w, b.h, 5.0f,
+                         0.065f, 0.075f, 0.105f, 0.92f,
+                         b.r, b.g, b.b, b.isPinned ? 0.72f : 0.45f, 1.0f, 0.30f);
+            append_sdf_circle(overlaySdfs, W, H, b.x + 9.0f, b.y + b.h * 0.5f, 3.0f, b.r, b.g, b.b, 1.0f, 0.0f);
+        }
+
+        // Bottom-Center Floating Glass Action Dock: [● ● ● ● 4 PINNED] [MORPH 4 VOICES ->] [+ WAV]
+        const float dockW = 340.0f, dockH = 42.0f;
+        const float dockX = mapCX - dockW * 0.5f;
+        const float dockY = H - 86.0f;
+        append_rrect(overlayRRects, W, H, dockX, dockY, dockW, dockH, 10.0f,
+                     0.072f, 0.082f, 0.112f, 0.94f,
+                     0.26f, 0.34f, 0.46f, 0.80f, 1.0f, 0.45f);
+        // Pinned voice color dots inside dock
+        for (size_t k = 0; k < std::min<size_t>(_pinnedVoices.size(), 6); ++k) {
+            int pidx = _pinnedVoices[k];
+            auto cc = (pidx >= 0 && static_cast<size_t>(pidx) < presets.size())
+                ? kuseu::diffsinger::TimbrePresetCurve::cluster_color(presets[static_cast<size_t>(pidx)].cluster_id)
+                : std::array<float, 3>{0.26f, 0.88f, 0.98f};
+            append_sdf_circle(overlaySdfs, W, H, dockX + 18.0f + k * 12.0f, dockY + 21.0f, 4.0f, cc[0], cc[1], cc[2], 0.98f, 0.0f);
+        }
+        // Primary Cyan CTA: MORPH N VOICES ->
+        float hbMorph = hover_boost(dockX + 128.0f, dockY + 7.0f, 138.0f, 28.0f);
+        append_rrect(overlayRRects, W, H, dockX + 128.0f, dockY + 7.0f, 138.0f, 28.0f, 6.0f,
+                     0.105f + hbMorph, 0.275f + hbMorph, 0.405f + hbMorph, 1.0f,
+                     0.26f, 0.84f, 0.98f, 0.90f, 1.0f, 0.65f);
+        // Secondary button: + WAV
+        float hbWav = hover_boost(dockX + 272.0f, dockY + 7.0f, 60.0f, 28.0f);
+        append_rrect(overlayRRects, W, H, dockX + 272.0f, dockY + 7.0f, 60.0f, 28.0f, 6.0f,
+                     0.095f + hbWav, 0.110f + hbWav, 0.148f + hbWav, 0.96f,
+                     0.30f + hbWav, 0.36f + hbWav, 0.48f + hbWav, 0.72f, 1.0f, 0.35f);
+    } else {
+        // ---- STAGE FOCUS MORPH MODE ----
+        // Subtle Polar Coordinate Compass behind constellation curves
+        const float compassR = std::min(canvasSX, canvasSY);
+        push_sdf_circle(stageCX, stageCY, compassR * 0.38f, 0.46f, 0.58f, 0.78f, 0.085f, 0.986f);
+        push_sdf_circle(stageCX, stageCY, compassR * 0.74f, 0.46f, 0.58f, 0.78f, 0.070f, 0.991f);
+        push_sdf_circle(stageCX, stageCY, compassR * 1.08f, 0.46f, 0.58f, 0.78f, 0.055f, 0.994f);
+        push_seg(stageCX - compassR * 1.12f, stageCY, stageCX + compassR * 1.12f, stageCY, 0.8f, 0.38f, 0.48f, 0.64f, 0.11f);
+        push_seg(stageCX, stageCY - compassR * 1.06f, stageCX, stageCY + compassR * 1.06f, 0.8f, 0.38f, 0.48f, 0.64f, 0.11f);
+
         float nx = std::clamp((_timbreCursorX - 0.50f) / 0.34f, -1.0f, 1.0f);
         float ny = std::clamp((_timbreCursorY - 0.50f) / 0.34f, -1.0f, 1.0f);
-        _lastMorph = _timbreEngine.eval_morph(nx, ny, _timbrePage, 5, 0.58f, _shadowSubtract ? 0.50f : 0.0f);
-        for (const auto& ev : _lastMorph.nodes) {
-            nodes.push_back({
-                canvasCX + ev.x * canvasSX,
-                canvasCY + ev.y * canvasSY,
-                ev.r, ev.g, ev.b, ev.lit_factor, ev.preset_idx
-            });
-        }
-    } else {
-        auto add_arc = [&](int arcId, float r, float g, float b, std::initializer_list<std::pair<float, float>> pts) {
-            for (auto [px, py] : pts) {
-                float sx = px * W, sy = py * H;
-                float d = std::hypot(sx - mx, sy - my);
-                float sig = std::min(W, H) * 0.21f;
-                nodes.push_back({sx, sy, r, g, b, std::exp(-(d * d) / (2.0f * sig * sig)), arcId});
+        const float mx = stageCX + nx * canvasSX;
+        const float my = stageCY + ny * canvasSY;
+
+        struct Node { float x, y, r, g, b, lit; int arc; };
+        std::vector<Node> nodes;
+        if (_timbreEngine.loaded()) {
+            if (_pinnedVoices.empty()) _pinnedVoices = _timbreEngine.default_pinned_indices(4);
+            _lastMorph = _timbreEngine.eval_morph_pinned(nx, ny, _pinnedVoices, 0.58f, _shadowSubtract ? 0.50f : 0.0f);
+            for (const auto& ev : _lastMorph.nodes) {
+                nodes.push_back({
+                    stageCX + ev.x * canvasSX,
+                    stageCY + ev.y * canvasSY,
+                    ev.r, ev.g, ev.b, ev.lit_factor, ev.preset_idx
+                });
             }
-        };
-        add_arc(0, 0.34f, 0.84f, 0.98f, {{0.355f,0.175f},{0.342f,0.335f},{0.296f,0.435f},{0.292f,0.515f},{0.308f,0.590f}});
-        add_arc(1, 0.96f, 0.62f, 0.28f, {{0.488f,0.485f},{0.525f,0.398f},{0.576f,0.395f},{0.552f,0.482f},{0.502f,0.592f}});
-        add_arc(2, 0.56f, 0.48f, 0.98f, {{0.382f,0.635f},{0.444f,0.678f},{0.508f,0.742f},{0.566f,0.830f}});
-    }
-
-    // Luminous circular Light-Zone boundary ring around cursor (shows Lit vs Shadow boundary!)
-    const float lightRadPx = 0.58f * std::min(canvasSX, canvasSY);
-    if (_shadowSubtract) {
-        // Delicate soft radial wash inside the Light Zone
-        push_sdf_circle(mx, my, lightRadPx, 0.34f, 0.68f, 0.94f, 0.055f, -1.0f);
-        // Subtle outer halo around the ring edge
-        push_sdf_circle(mx, my, lightRadPx + 3.0f, 0.38f, 0.74f, 0.98f, 0.10f, 0.960f);
-        // Crisp glowing cyan-tinted boundary ring
-        push_sdf_circle(mx, my, lightRadPx, 0.48f, 0.78f, 0.98f, 0.26f, 0.988f);
-    }
-
-    // 1. Draw constellation spine lines connecting nodes within each curve
-    for (size_t i = 1; i < nodes.size(); ++i) {
-        if (nodes[i].arc == nodes[i - 1].arc) {
-            float lAvg = 0.5f * (std::max(0.0f, nodes[i].lit) + std::max(0.0f, nodes[i - 1].lit));
-            float alpha = 0.16f + 0.54f * lAvg;
-            push_seg(nodes[i - 1].x, nodes[i - 1].y, nodes[i].x, nodes[i].y, 1.5f,
-                     nodes[i].r, nodes[i].g, nodes[i].b, alpha);
         }
-    }
 
-    // Draw Vocoflex gravity spoke lines:
-    //   Lit nodes (lit > 0): warm colored additive spokes
-    //   Closest Shadowed nodes (lit < -0.22): subtle crimson/indigo subtractive spokes (clean, uncluttered)
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        if (nodes[i].lit > 0.08f) {
-            float sa = std::clamp(nodes[i].lit * 0.58f, 0.08f, 0.54f);
-            push_seg(mx, my, nodes[i].x, nodes[i].y, 1.25f, nodes[i].r, nodes[i].g, nodes[i].b, sa);
-        } else if (nodes[i].lit < -0.22f) {
-            float sa = std::clamp((-nodes[i].lit - 0.20f) * 0.65f, 0.04f, 0.26f);
-            push_seg(mx, my, nodes[i].x, nodes[i].y, 0.85f, 0.78f, 0.36f, 0.52f, sa);
+        // Luminous circular Light-Zone boundary ring around cursor
+        const float lightRadPx = 0.58f * std::min(canvasSX, canvasSY);
+        if (_shadowSubtract) {
+            push_sdf_circle(mx, my, lightRadPx, 0.34f, 0.68f, 0.94f, 0.055f, -1.0f);
+            push_sdf_circle(mx, my, lightRadPx + 3.0f, 0.38f, 0.74f, 0.98f, 0.10f, 0.960f);
+            push_sdf_circle(mx, my, lightRadPx, 0.48f, 0.78f, 0.98f, 0.26f, 0.988f);
         }
-    }
 
-    // Draw SDF anti-aliased glowing constellation dots (dual-layer SDF bloom when Lit, dimmed/desaturated in Shadow)
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const bool isLit = (nodes[i].lit > 0.0f);
-        const float act = isLit ? std::clamp(nodes[i].lit * 1.25f, 0.35f, 1.0f) : 0.20f;
-        const float rad = isLit ? (6.2f + 2.0f * act) : 5.2f;
-        if (isLit) {
-            // Lush dual-layer SDF halo: 2.4x soft outer glow + 1.45x inner bloom
-            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 2.40f, nodes[i].r, nodes[i].g, nodes[i].b, 0.22f * act, -1.0f);
-            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 1.45f, nodes[i].r, nodes[i].g, nodes[i].b, 0.38f * act, -1.0f);
+        // Constellation spine lines
+        for (size_t i = 1; i < nodes.size(); ++i) {
+            if (nodes[i].arc == nodes[i - 1].arc) {
+                const bool isHov = (nodes[i].arc == _hoveredPresetIdx);
+                float lAvg = 0.5f * (std::max(0.0f, nodes[i].lit) + std::max(0.0f, nodes[i - 1].lit));
+                float alpha = (isHov ? 0.38f : 0.18f) + 0.56f * lAvg;
+                push_seg(nodes[i - 1].x, nodes[i - 1].y, nodes[i].x, nodes[i].y, isHov ? 2.2f : 1.5f,
+                         nodes[i].r, nodes[i].g, nodes[i].b, alpha);
+            }
         }
-        float dim = isLit ? (0.58f + 0.42f * act) : 0.36f;
-        push_sdf_circle(nodes[i].x, nodes[i].y, rad,
-                        std::min(1.0f, nodes[i].r * dim + (isLit ? 0.10f * act : 0.0f)),
-                        std::min(1.0f, nodes[i].g * dim + (isLit ? 0.10f * act : 0.0f)),
-                        std::min(1.0f, nodes[i].b * dim + (isLit ? 0.10f * act : 0.0f)),
-                        isLit ? (0.72f + 0.28f * act) : 0.42f, 0.0f);
-        if (isLit) {
-            // Crisp bright core highlight
-            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 0.46f,
-                            std::min(1.0f, nodes[i].r + 0.32f),
-                            std::min(1.0f, nodes[i].g + 0.32f),
-                            std::min(1.0f, nodes[i].b + 0.32f),
-                            0.52f * act, 0.0f);
-        } else if (nodes[i].lit < -0.06f) {
-            // Subtle shadow ring outline indicating active subtraction
-            push_sdf_circle(nodes[i].x, nodes[i].y, rad + 2.2f, 0.76f, 0.36f, 0.50f, 0.38f, 0.78f);
-        }
-    }
 
-    // 2. Draw Glowing Directional Multi-Color Morph Cursor (Vocoflex signature ring!)
-    push_sdf_circle(mx, my, 42.0f, 0.36f, 0.74f, 0.98f, 0.24f, -1.0f);
-    constexpr int kRingSegs = 24;
-    const float rMid = 20.5f;
-    for (int s = 0; s < kRingSegs; ++s) {
-        float a0 = static_cast<float>(s) / kRingSegs * 6.2831853f;
-        float a1 = static_cast<float>(s + 1) / kRingSegs * 6.2831853f;
-        float am = 0.5f * (a0 + a1);
-        float dirX = std::cos(am), dirY = std::sin(am);
-        float cr = 0.25f, cg = 0.45f, cb = 0.65f, csum = 0.15f;
+        // Gravity spokes (Lit additive + Shadow subtractive)
         for (size_t i = 0; i < nodes.size(); ++i) {
-            if (nodes[i].lit <= 0.05f) continue;
-            float dx = nodes[i].x - mx, dy = nodes[i].y - my;
-            float dl = std::max(1.0f, std::hypot(dx, dy));
-            float align = std::max(0.0f, (dx / dl) * dirX + (dy / dl) * dirY);
-            float kw = nodes[i].lit * (0.25f + align * align * 2.4f);
-            cr += nodes[i].r * kw; cg += nodes[i].g * kw; cb += nodes[i].b * kw; csum += kw;
+            if (nodes[i].lit > 0.08f) {
+                float sa = std::clamp(nodes[i].lit * 0.58f, 0.08f, 0.54f);
+                push_seg(mx, my, nodes[i].x, nodes[i].y, 1.25f, nodes[i].r, nodes[i].g, nodes[i].b, sa);
+            } else if (nodes[i].lit < -0.22f) {
+                float sa = std::clamp((-nodes[i].lit - 0.20f) * 0.65f, 0.04f, 0.26f);
+                push_seg(mx, my, nodes[i].x, nodes[i].y, 0.85f, 0.78f, 0.36f, 0.52f, sa);
+            }
         }
-        push_seg(mx + std::cos(a0) * rMid, my + std::sin(a0) * rMid,
-                 mx + std::cos(a1) * rMid, my + std::sin(a1) * rMid,
-                 4.2f, cr / csum, cg / csum, cb / csum, 0.96f);
+
+        // Dual-layer SDF bloom constellation dots
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const bool isLit = (nodes[i].lit > 0.0f);
+            const float act = isLit ? std::clamp(nodes[i].lit * 1.25f, 0.35f, 1.0f) : 0.20f;
+            const float rad = isLit ? (6.0f + 2.0f * act) : 5.0f;
+            if (isLit) {
+                push_sdf_circle(nodes[i].x, nodes[i].y, rad * 2.40f, nodes[i].r, nodes[i].g, nodes[i].b, 0.22f * act, -1.0f);
+                push_sdf_circle(nodes[i].x, nodes[i].y, rad * 1.45f, nodes[i].r, nodes[i].g, nodes[i].b, 0.38f * act, -1.0f);
+            }
+            float dim = isLit ? (0.58f + 0.42f * act) : 0.36f;
+            push_sdf_circle(nodes[i].x, nodes[i].y, rad,
+                            std::min(1.0f, nodes[i].r * dim + (isLit ? 0.10f * act : 0.0f)),
+                            std::min(1.0f, nodes[i].g * dim + (isLit ? 0.10f * act : 0.0f)),
+                            std::min(1.0f, nodes[i].b * dim + (isLit ? 0.10f * act : 0.0f)),
+                            isLit ? (0.72f + 0.28f * act) : 0.42f, 0.0f);
+            if (isLit) {
+                push_sdf_circle(nodes[i].x, nodes[i].y, rad * 0.46f,
+                                std::min(1.0f, nodes[i].r + 0.32f),
+                                std::min(1.0f, nodes[i].g + 0.32f),
+                                std::min(1.0f, nodes[i].b + 0.32f),
+                                0.52f * act, 0.0f);
+            } else if (nodes[i].lit < -0.06f) {
+                push_sdf_circle(nodes[i].x, nodes[i].y, rad + 2.2f, 0.76f, 0.36f, 0.50f, 0.38f, 0.78f);
+            }
+        }
+
+        // Hovered curve floating dark-glass badge
+        if (_hoveredPresetIdx >= 0 && static_cast<size_t>(_hoveredPresetIdx) < _timbreEngine.presets().size()) {
+            const auto& hp = _timbreEngine.presets()[static_cast<size_t>(_hoveredPresetIdx)];
+            char hbuf[80];
+            std::snprintf(hbuf, sizeof(hbuf), "%s · %c · %.0fHz · %s",
+                          hp.id.c_str(), hp.gender, hp.f0_hz,
+                          kuseu::diffsinger::TimbrePresetCurve::cluster_short_name(hp.cluster_id));
+            const float bw = 178.0f, bh = 22.0f;
+            float bx = std::clamp(static_cast<float>(_hoverPt.x) + 14.0f, stageCX - canvasSX, W - bw - 14.0f);
+            float by = std::clamp(static_cast<float>(_hoverPt.y) - 28.0f, 54.0f, H - 62.0f);
+            floatingBadges.push_back({bx, by, bw, bh, hp.color[0], hp.color[1], hp.color[2], hbuf, true});
+            append_rrect(overlayRRects, W, H, bx, by, bw, bh, 5.0f,
+                         0.065f, 0.075f, 0.105f, 0.94f,
+                         hp.color[0], hp.color[1], hp.color[2], 0.76f, 1.0f, 0.35f);
+            append_sdf_circle(overlaySdfs, W, H, bx + 10.0f, by + bh * 0.5f, 3.2f, hp.color[0], hp.color[1], hp.color[2], 1.0f, 0.0f);
+        }
+
+        // Glowing Directional Multi-Color Morph Cursor
+        push_sdf_circle(mx, my, 42.0f, 0.36f, 0.74f, 0.98f, 0.24f, -1.0f);
+        constexpr int kRingSegs = 24;
+        const float rMid = 20.5f;
+        for (int s = 0; s < kRingSegs; ++s) {
+            float a0 = static_cast<float>(s) / kRingSegs * 6.2831853f;
+            float a1 = static_cast<float>(s + 1) / kRingSegs * 6.2831853f;
+            float am = 0.5f * (a0 + a1);
+            float dirX = std::cos(am), dirY = std::sin(am);
+            float cr = 0.25f, cg = 0.45f, cb = 0.65f, csum = 0.15f;
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (nodes[i].lit <= 0.05f) continue;
+                float dx = nodes[i].x - mx, dy = nodes[i].y - my;
+                float dl = std::max(1.0f, std::hypot(dx, dy));
+                float align = std::max(0.0f, (dx / dl) * dirX + (dy / dl) * dirY);
+                float kw = nodes[i].lit * (0.25f + align * align * 2.4f);
+                cr += nodes[i].r * kw; cg += nodes[i].g * kw; cb += nodes[i].b * kw; csum += kw;
+            }
+            push_seg(mx + std::cos(a0) * rMid, my + std::sin(a0) * rMid,
+                     mx + std::cos(a1) * rMid, my + std::sin(a1) * rMid,
+                     4.2f, cr / csum, cg / csum, cb / csum, 0.96f);
+        }
+        push_sdf_circle(mx, my, 17.5f, 0.10f, 0.12f, 0.16f, 0.96f, 0.0f);
+        push_sdf_circle(mx, my, 6.2f, 0.94f, 0.96f, 1.0f, 0.98f, 0.0f);
+
+        // Dual Etched Vertical Micro-Faders: PITCH (emerald) & FORMANT (ice-cyan bipolar)
+        auto draw_etched_fader = [&](float fx, float valNorm, float fr, float fg, float fb, bool bipolar) {
+            // Recessed groove
+            push_rrect(fx - 2.0f, sy0, 4.0f, sy1 - sy0, 2.0f,
+                       0.040f, 0.046f, 0.064f, 0.96f,
+                       0.22f, 0.26f, 0.34f, 0.55f, 0.8f, 0.0f);
+            // 9 etched horizontal tick marks (longer center detent)
+            for (int t = 0; t <= 8; ++t) {
+                float ty = sy0 + (sy1 - sy0) * (static_cast<float>(t) / 8.0f);
+                bool center = (t == 4);
+                float tw = center ? 6.0f : 3.5f;
+                push_seg(fx - 5.0f - tw, ty, fx - 5.0f, ty, center ? 1.2f : 0.8f, 0.45f, 0.52f, 0.64f, center ? 0.68f : 0.34f);
+                push_seg(fx + 5.0f, ty, fx + 5.0f + tw, ty, center ? 1.2f : 0.8f, 0.45f, 0.52f, 0.64f, center ? 0.68f : 0.34f);
+            }
+            const float ky = sy1 - std::clamp(valNorm, 0.0f, 1.0f) * (sy1 - sy0);
+            const float cy = 0.5f * (sy0 + sy1);
+            if (bipolar) {
+                push_seg(fx, std::min(cy, ky), fx, std::max(cy, ky), 2.8f, fr, fg, fb, 0.95f);
+            } else {
+                push_seg(fx, ky, fx, sy1, 2.8f, fr, fg, fb, 0.95f);
+            }
+            // Precision machined circular thumb with luminous rim
+            push_sdf_circle(fx, ky, 8.2f, 0.11f, 0.13f, 0.17f, 1.0f, 0.0f);
+            push_sdf_circle(fx, ky, 8.6f, fr, fg, fb, 0.92f, 0.74f);
+            push_sdf_circle(fx, ky, 2.6f, 0.95f, 0.98f, 1.0f, 0.90f, 0.0f);
+        };
+        draw_etched_fader(fpX, _macros[3], 0.22f, 0.86f, 0.56f, false);       // PITCH (emerald)
+        draw_etched_fader(ffX, _formantShiftNorm, 0.24f, 0.82f, 0.98f, true); // FORMANT (ice-cyan bipolar)
+
+        // SHADOW - LED Indicator Pill under dual faders
+        float hbShd = hover_boost(shdX, shdY, 86.0f, 24.0f);
+        push_rrect(shdX, shdY, 86.0f, 24.0f, 5.0f,
+                   0.082f + hbShd, 0.090f + hbShd, 0.118f + hbShd, 0.94f,
+                   (_shadowSubtract ? 0.90f : 0.28f) + hbShd, (_shadowSubtract ? 0.42f : 0.32f) + hbShd, (_shadowSubtract ? 0.58f : 0.40f) + hbShd,
+                   _shadowSubtract ? 0.78f : 0.58f, 1.0f, 0.35f);
+        push_led(shdX + 12.0f, shdY + 12.0f, 3.0f, 0.92f, 0.42f, 0.58f, _shadowSubtract);
+
+        // Bottom-Right Mini Vocal Spectrum Pulse Bars (14 bars driven by _meterL/_meterR + crisp harmonic silhouette)
+        const float spX = W - 118.0f;
+        const float spBaseY = H - 40.0f;
+        const float spMaxH = 28.0f;
+        const float liveAmp = std::max(_meterL, _meterR);
+        static constexpr float kHarmonicProfile[14] = {
+            0.24f, 0.46f, 0.78f, 0.92f, 0.64f, 0.86f, 0.72f, 0.52f, 0.68f, 0.48f, 0.38f, 0.30f, 0.22f, 0.16f
+        };
+        for (int b = 0; b < 14; ++b) {
+            float lvl = (liveAmp > 0.02f)
+                ? std::clamp(kHarmonicProfile[b] * (0.30f + liveAmp * 0.95f), 0.12f, 1.0f)
+                : (kHarmonicProfile[b] * 0.48f);
+            float bh = std::max(3.0f, lvl * spMaxH);
+            float bx = spX + b * 7.0f;
+            float t = static_cast<float>(b) / 13.0f;
+            push_rrect(bx, spBaseY - bh, 4.2f, bh, 2.0f,
+                       0.20f + 0.08f * t, 0.78f + 0.12f * (1.0f - t), 0.98f - 0.34f * t,
+                       liveAmp > 0.02f ? 0.86f : 0.42f,
+                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.25f);
+        }
     }
-    push_sdf_circle(mx, my, 17.5f, 0.13f, 0.15f, 0.19f, 0.96f, 0.0f);
-    push_sdf_circle(mx, my, 6.2f, 0.92f, 0.95f, 0.98f, 0.98f, 0.0f);
 
-    // 3. Left Minimal Vertical Pitch / Formant Fader + Shadow Subtraction Toggle
-    const float sx = 52.0f;
-    const float sy0 = H * 0.32f;
-    const float sy1 = H * 0.70f;
-    const float knobY = sy1 - _macros[3] * (sy1 - sy0);
-    push_seg(sx, sy0, sx, knobY, 1.8f, 0.48f, 0.52f, 0.60f, 0.70f);
-    push_seg(sx, knobY, sx, sy1, 2.2f, 0.34f, 0.86f, 0.52f, 0.95f);
-    push_sdf_circle(sx, knobY, 9.0f, 0.14f, 0.16f, 0.20f, 1.0f, 0.0f);
-    push_sdf_circle(sx, knobY, 9.5f, 0.88f, 0.92f, 0.96f, 0.92f, 0.76f);
+    // =========================================================================
+    // 2. COLLAPSIBLE LEFT VOICE LIBRARY DRAWER (x = 0..248, y = 46..H-32)
+    // =========================================================================
+    std::vector<int> drawerFiltered;
+    if (_showVoiceDrawer) {
+        drawerFiltered = [self drawerFilteredPresets];
+        const float dW = 248.0f;
+        const float dTop = 46.0f;
+        const float dH = H - 78.0f;
+        // Frosted dark-obsidian drawer backdrop
+        append_rrect(overlayRRects, W, H, 0.0f, dTop, dW, dH, 0.0f,
+                     0.068f, 0.076f, 0.102f, 0.96f,
+                     0.24f, 0.30f, 0.40f, 0.65f, 1.0f, 0.0f);
 
-    // 3.5 Matte Translucent Top Header Bar (0..46px) & Bottom Telemetry Bar Divider (H - 32px)
-    push_rect(0.0f, 0.0f, W, 46.0f, 0.075f, 0.082f, 0.104f, 0.88f);
+        // Top action row: [+ IMPORT WAV] (10..116), [+ PALETTE] (122..210), [<] (216..238)
+        float hbImp = hover_boost(10.0f, 54.0f, 106.0f, 26.0f);
+        append_rrect(overlayRRects, W, H, 10.0f, 54.0f, 106.0f, 26.0f, 5.0f,
+                     0.095f + hbImp, 0.215f + hbImp, 0.320f + hbImp, 0.98f,
+                     0.26f, 0.80f, 0.98f, 0.78f, 1.0f, 0.45f);
+        float hbPalD = hover_boost(122.0f, 54.0f, 88.0f, 26.0f);
+        append_rrect(overlayRRects, W, H, 122.0f, 54.0f, 88.0f, 26.0f, 5.0f,
+                     0.100f + hbPalD, 0.105f + hbPalD, 0.140f + hbPalD, 0.96f,
+                     (_showPalette ? 0.96f : 0.34f), (_showPalette ? 0.64f : 0.38f), (_showPalette ? 0.12f : 0.48f),
+                     0.75f, 1.0f, 0.35f);
+        float hbCol = hover_boost(216.0f, 54.0f, 22.0f, 26.0f);
+        append_rrect(overlayRRects, W, H, 216.0f, 54.0f, 22.0f, 26.0f, 5.0f,
+                     0.090f + hbCol, 0.100f + hbCol, 0.132f + hbCol, 0.96f,
+                     0.28f, 0.33f, 0.42f, 0.65f, 1.0f, 0.25f);
+
+        // Cluster filter chips row (y = 88..110): ALL, BRI, BELT, BRTH, DEEP
+        for (int c = 0; c < 5; ++c) {
+            int cid = (c == 0) ? -1 : (c - 1);
+            bool active = (_drawerClusterFilter == cid);
+            float cx = 10.0f + c * 46.0f;
+            float hbC = hover_boost(cx, 88.0f, 42.0f, 22.0f);
+            auto cc = (cid >= 0) ? kuseu::diffsinger::TimbrePresetCurve::cluster_color(cid)
+                                 : std::array<float, 3>{0.26f, 0.84f, 0.98f};
+            append_rrect(overlayRRects, W, H, cx, 88.0f, 42.0f, 22.0f, 4.5f,
+                         active ? (cc[0] * 0.22f + 0.04f) : (0.085f + hbC),
+                         active ? (cc[1] * 0.22f + 0.04f) : (0.095f + hbC),
+                         active ? (cc[2] * 0.22f + 0.04f) : (0.125f + hbC), 0.96f,
+                         active ? cc[0] : 0.24f, active ? cc[1] : 0.28f, active ? cc[2] : 0.36f,
+                         active ? 0.82f : 0.55f, 1.0f, active ? 0.40f : 0.15f);
+        }
+
+        // Scrollable Voice Cards (y = 118 .. H - 38)
+        const auto& presets = _timbreEngine.presets();
+        const float listTop = 118.0f;
+        const float listBot = H - 38.0f;
+        const float cardH = 44.0f, cardGap = 5.0f;
+        for (size_t row = 0; row < drawerFiltered.size(); ++row) {
+            float cy = listTop + static_cast<float>(row) * (cardH + cardGap) - _drawerScrollY;
+            if (cy < listTop - 2.0f || cy + cardH > listBot) continue;
+            int pidx = drawerFiltered[row];
+            const auto& pr = presets[static_cast<size_t>(pidx)];
+            const bool pinned = [self isPresetPinned:pidx];
+            auto cc = kuseu::diffsinger::TimbrePresetCurve::cluster_color(pr.cluster_id);
+            float hbCard = hover_boost(10.0f, cy, 228.0f, cardH);
+
+            append_rrect(overlayRRects, W, H, 10.0f, cy, 228.0f, cardH, 6.0f,
+                         pinned ? (0.085f + cc[0] * 0.08f + hbCard) : (0.082f + hbCard),
+                         pinned ? (0.098f + cc[1] * 0.08f + hbCard) : (0.092f + hbCard),
+                         pinned ? (0.132f + cc[2] * 0.08f + hbCard) : (0.120f + hbCard), 0.96f,
+                         pinned ? cc[0] : 0.22f, pinned ? cc[1] : 0.26f, pinned ? cc[2] : 0.34f,
+                         pinned ? 0.78f : 0.50f, 1.0f, pinned ? 0.35f : 0.15f);
+
+            // Left glowing color LED
+            append_sdf_circle(overlaySdfs, W, H, 22.0f, cy + 16.0f, 4.0f, cc[0], cc[1], cc[2], pinned ? 1.0f : 0.65f, 0.0f);
+
+            // Miniature 28x16px real PCA curve sparkline (x = 152..182, y = cy+14..cy+30)
+            if (pr.nodes.size() >= 2) {
+                const float spx0 = 152.0f, spy0 = cy + 12.0f, spw = 30.0f, sph = 20.0f;
+                float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                for (const auto& nd : pr.nodes) {
+                    minX = std::min(minX, nd.x); maxX = std::max(maxX, nd.x);
+                    minY = std::min(minY, nd.y); maxY = std::max(maxY, nd.y);
+                }
+                float rx = std::max(0.08f, maxX - minX);
+                float ry = std::max(0.08f, maxY - minY);
+                for (size_t k = 1; k < pr.nodes.size(); ++k) {
+                    float ax = spx0 + ((pr.nodes[k - 1].x - minX) / rx) * spw;
+                    float ay = spy0 + ((pr.nodes[k - 1].y - minY) / ry) * sph;
+                    float bx = spx0 + ((pr.nodes[k].x - minX) / rx) * spw;
+                    float by = spy0 + ((pr.nodes[k].y - minY) / ry) * sph;
+                    float dx = bx - ax, dy = by - ay;
+                    float len = std::max(0.001f, std::hypot(dx, dy));
+                    float nxv = -dy / len * 0.85f, nyv = dx / len * 0.85f;
+                    float alpha = pinned ? 0.90f : 0.48f;
+                    overlayVerts.push_back({to_ndc_x(ax + nxv), to_ndc_y(ay + nyv), cc[0], cc[1], cc[2], alpha});
+                    overlayVerts.push_back({to_ndc_x(bx + nxv), to_ndc_y(by + nyv), cc[0], cc[1], cc[2], alpha});
+                    overlayVerts.push_back({to_ndc_x(ax - nxv), to_ndc_y(ay - nyv), cc[0], cc[1], cc[2], alpha});
+                    overlayVerts.push_back({to_ndc_x(bx + nxv), to_ndc_y(by + nyv), cc[0], cc[1], cc[2], alpha});
+                    overlayVerts.push_back({to_ndc_x(bx - nxv), to_ndc_y(by - nyv), cc[0], cc[1], cc[2], alpha});
+                    overlayVerts.push_back({to_ndc_x(ax - nxv), to_ndc_y(ay - nyv), cc[0], cc[1], cc[2], alpha});
+                }
+            }
+
+            // Right PIN badge pill (x = 192..230, y = cy+11..cy+33)
+            append_rrect(overlayRRects, W, H, 192.0f, cy + 11.0f, 38.0f, 22.0f, 4.5f,
+                         pinned ? 0.11f : 0.065f, pinned ? 0.24f : 0.072f, pinned ? 0.34f : 0.095f, 0.96f,
+                         pinned ? cc[0] : 0.28f, pinned ? cc[1] : 0.32f, pinned ? cc[2] : 0.42f,
+                         pinned ? 0.85f : 0.55f, 1.0f, pinned ? 0.45f : 0.10f);
+        }
+    }
+
+    // =========================================================================
+    // 3. TOP HEADER BAR (0..46px) & BOTTOM TELEMETRY BAR (H-32..H)
+    // =========================================================================
+    push_rect(0.0f, 0.0f, W, 46.0f, 0.068f, 0.075f, 0.098f, 0.94f);
     push_rect(0.0f, 0.0f, W, 1.0f, 0.20f, 0.23f, 0.30f, 0.45f);
     push_rect(0.0f, 45.0f, W, 1.0f, 0.22f, 0.26f, 0.35f, 0.58f);
-    push_rect(0.0f, H - 32.0f, W, 32.0f, 0.068f, 0.075f, 0.096f, 0.72f);
+    push_rect(0.0f, H - 32.0f, W, 32.0f, 0.062f, 0.068f, 0.090f, 0.84f);
     push_rect(0.0f, H - 32.0f, W, 1.0f, 0.22f, 0.26f, 0.35f, 0.48f);
 
-    // 4. Unified Pro-Audio SDF Rounded Header Pills: [BANK 1/8], [STUDIO | TIMBRE], [PALETTE], [QUALITY], [REALTIME] + [SHADOW -]
+    // 4. Unified Pro-Audio Header Pills:
+    //    [● VOICES N/40] [MAP (40) | STAGE] [STUDIO | TIMBRE] [● PALETTE] [QUALITY] [● REALTIME]
     {
-        // BANK 1/8 LED Indicator Pill
-        float hb = hover_boost(222.0f, 10.0f, 116.0f, 26.0f);
-        push_rrect(222.0f, 10.0f, 116.0f, 26.0f, 5.0f,
-                   0.082f + hb, 0.090f + hb, 0.118f + hb, 0.94f,
-                   0.28f + hb, 0.34f + hb, 0.44f + hb, 0.78f, 1.0f, 0.35f);
-        push_led(234.0f, 23.0f, 3.0f, 0.220f, 0.741f, 0.973f, true);
+        // VOICES N/40 Drawer Toggle Pill (x = 122..234)
+        float hb = hover_boost(122.0f, 10.0f, 112.0f, 26.0f);
+        push_rrect(122.0f, 10.0f, 112.0f, 26.0f, 5.0f,
+                   0.082f + hb, 0.090f + hb, 0.118f + hb, 0.96f,
+                   (_showVoiceDrawer ? 0.26f : 0.28f) + hb, (_showVoiceDrawer ? 0.84f : 0.34f) + hb, (_showVoiceDrawer ? 0.98f : 0.44f) + hb,
+                   _showVoiceDrawer ? 0.86f : 0.68f, 1.0f, 0.35f);
+        push_led(134.0f, 23.0f, 3.0f, 0.26f, 0.84f, 0.98f, _showVoiceDrawer);
 
-        // Unified Segmented Control Pill: [STUDIO | TIMBRE] (identical to Studio view!)
+        // Segmented Sub-mode Control Pill: [MAP (40) | STAGE] (x = 244..382)
+        push_rrect(244.0f, 10.0f, 138.0f, 26.0f, 6.0f,
+                   0.052f, 0.058f, 0.078f, 0.98f,
+                   0.20f, 0.24f, 0.32f, 0.85f, 1.0f, 0.0f);
+        if (_timbreSubMode == 1) {
+            float hbM = hover_boost(246.5f, 12.5f, 66.5f, 21.0f);
+            push_rrect(246.5f, 12.5f, 66.5f, 21.0f, 4.5f,
+                       0.105f + hbM, 0.255f + hbM, 0.370f + hbM, 1.0f,
+                       0.26f, 0.84f, 0.98f, 0.88f, 1.0f, 0.65f);
+        } else {
+            float hbS = hover_boost(313.0f, 12.5f, 66.5f, 21.0f);
+            push_rrect(313.0f, 12.5f, 66.5f, 21.0f, 4.5f,
+                       0.105f + hbS, 0.255f + hbS, 0.370f + hbS, 1.0f,
+                       0.26f, 0.84f, 0.98f, 0.88f, 1.0f, 0.65f);
+        }
+
+        // Global Segmented Control Pill: [STUDIO | TIMBRE] (x = 460..576)
         if (W >= 920.0f) {
             push_rrect(460.0f, 10.0f, 116.0f, 26.0f, 6.0f,
                        0.055f, 0.060f, 0.080f, 0.96f,
@@ -2537,7 +3141,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                        0.105f + hbTm, 0.255f + hbTm, 0.370f + hbTm, 1.0f,
                        0.220f, 0.741f, 0.973f, 0.88f, 1.0f, 0.65f);
 
-            // PALETTE LED Indicator Pill
+            // PALETTE LED Indicator Pill (x = 590..678)
             float hbPal = hover_boost(590.0f, 10.0f, 88.0f, 26.0f);
             push_rrect(590.0f, 10.0f, 88.0f, 26.0f, 5.0f,
                        0.082f + hbPal, 0.090f + hbPal, 0.118f + hbPal, 0.94f,
@@ -2559,30 +3163,22 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                    (_realtimeMode ? 0.063f : 0.28f) + hb, (_realtimeMode ? 0.725f : 0.32f) + hb, (_realtimeMode ? 0.506f : 0.40f) + hb,
                    _realtimeMode ? 0.78f : 0.60f, 1.0f, 0.35f);
         push_led(W - 93.0f, 23.0f, 3.2f, 0.063f, 0.725f, 0.506f, _realtimeMode);
-
-        // SHADOW - LED Indicator Pill below left fader
-        hb = hover_boost(14.0f, H * 0.75f, 78.0f, 24.0f);
-        push_rrect(14.0f, H * 0.75f, 78.0f, 24.0f, 5.0f,
-                   0.082f + hb, 0.090f + hb, 0.118f + hb, 0.94f,
-                   (_shadowSubtract ? 0.90f : 0.28f) + hb, (_shadowSubtract ? 0.42f : 0.32f) + hb, (_shadowSubtract ? 0.58f : 0.40f) + hb,
-                   _shadowSubtract ? 0.78f : 0.58f, 1.0f, 0.35f);
-        push_led(26.0f, H * 0.75f + 12.0f, 3.0f, 0.92f, 0.42f, 0.58f, _shadowSubtract);
     }
 
-    // 5. Optional Floating Vocoflex-style Voice Palette + 16-char Voice Code Panel (layered cleanly on top!)
-    if (_showPalette) {
-        const float px = W - 248.0f, py = 58.0f, pw = 228.0f, ph = 270.0f;
+    // 5. Optional Floating Vocoflex-style Voice Palette + 16-char Voice Code (COPY & PASTE)
+    if (_showPalette && _timbreSubMode == 0) {
+        const float px = W - 248.0f, py = 58.0f, pw = 228.0f, ph = 276.0f;
         append_rrect(overlayRRects, W, H, px, py, pw, ph, 8.0f,
-                     0.082f, 0.090f, 0.118f, 0.95f,
-                     0.30f, 0.36f, 0.46f, 0.78f, 1.0f, 0.45f);
+                     0.075f, 0.084f, 0.112f, 0.96f,
+                     0.30f, 0.36f, 0.46f, 0.80f, 1.0f, 0.45f);
 
-        // 2D Gender (X) x Weight (Y) Gradient Color Pad (16x10 smooth tiles)
+        // 2D Gender (X) x Weight (Y) Gradient Color Pad
         const float gx = px + 14.0f, gy = py + 34.0f, gw = 200.0f, gh = 130.0f;
         constexpr int kCols = 16, kRows = 10;
         for (int r = 0; r < kRows; ++r) {
             for (int c = 0; c < kCols; ++c) {
-                float fx = (c + 0.5f) / kCols; // 0=Male/Blue -> 1=Female/WarmCoral
-                float fy = (r + 0.5f) / kRows; // 0=Heavy/Deep -> 1=Light/Airy
+                float fx = (c + 0.5f) / kCols;
+                float fy = (r + 0.5f) / kRows;
                 float cr = 0.20f + 0.68f * fx;
                 float cg = 0.32f + 0.36f * (1.0f - std::fabs(fx - 0.5f) * 1.4f) + 0.16f * (1.0f - fy);
                 float cb = 0.84f - 0.50f * fx + 0.10f * (1.0f - fy);
@@ -2590,17 +3186,15 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                                   gw / kCols + 0.5f, gh / kRows + 0.5f, cr * 0.72f, cg * 0.72f, cb * 0.72f, 0.94f);
             }
         }
-        // Subtle crisp border frame around 2D pad
         append_rrect(overlayRRects, W, H, gx - 1.0f, gy - 1.0f, gw + 2.0f, gh + 2.0f, 3.0f,
                      0.0f, 0.0f, 0.0f, 0.0f,
                      0.42f, 0.50f, 0.62f, 0.65f, 1.0f, 0.0f);
-        // Reticle on 2D pad
         float rx = gx + (_paletteParams.gender * 0.5f + 0.5f) * gw;
         float ry = gy + (1.0f - (_paletteParams.weight * 0.5f + 0.5f)) * gh;
         append_sdf_circle(overlaySdfs, W, H, rx, ry, 7.5f, 0.98f, 0.98f, 1.0f, 0.96f, 0.62f);
 
-        // Horizontal Hue Spectrum Bar (Breathy <-> Belt <-> Warm <-> Airy)
-        const float hx = px + 14.0f, hy = py + 186.0f, hw = 200.0f, hh = 14.0f;
+        // Horizontal Hue Spectrum Bar
+        const float hx = px + 14.0f, hy = py + 184.0f, hw = 200.0f, hh = 13.0f;
         constexpr int kHueSegs = 24;
         for (int i = 0; i < kHueSegs; ++i) {
             float h6 = (static_cast<float>(i) / kHueSegs) * 6.0f;
@@ -2611,13 +3205,22 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                               0.25f + 0.70f * hr, 0.25f + 0.70f * hg, 0.25f + 0.70f * hb, 0.94f);
         }
         float hKnobX = hx + _paletteParams.hue * hw;
-        append_sdf_circle(overlaySdfs, W, H, hKnobX, hy + hh * 0.5f, 8.5f, 0.98f, 0.98f, 1.0f, 0.98f, 0.55f);
+        append_sdf_circle(overlaySdfs, W, H, hKnobX, hy + hh * 0.5f, 8.0f, 0.98f, 0.98f, 1.0f, 0.98f, 0.55f);
 
-        // Shareable Voice Code SDF Rounded Box (click to copy)
-        float hbCode = hover_boost(px + 14.0f, py + 222.0f, 200.0f, 28.0f);
-        append_rrect(overlayRRects, W, H, px + 14.0f, py + 222.0f, 200.0f, 28.0f, 5.0f,
-                     0.052f + hbCode * 0.5f, 0.058f + hbCode * 0.5f, 0.080f + hbCode * 0.5f, 1.0f,
-                     0.220f, 0.741f, 0.973f, 0.72f + hbCode, 1.0f, 0.30f);
+        // Shareable Voice Code Readout Box (y = py+216..py+238)
+        append_rrect(overlayRRects, W, H, px + 14.0f, py + 216.0f, 200.0f, 22.0f, 4.5f,
+                     0.048f, 0.055f, 0.076f, 1.0f,
+                     0.220f, 0.741f, 0.973f, 0.58f, 1.0f, 0.15f);
+
+        // Separate COPY and PASTE micro-buttons (y = py+244..py+266)
+        float hbCopy = hover_boost(px + 14.0f, py + 244.0f, 96.0f, 22.0f);
+        append_rrect(overlayRRects, W, H, px + 14.0f, py + 244.0f, 96.0f, 22.0f, 4.5f,
+                     0.095f + hbCopy, 0.205f + hbCopy, 0.305f + hbCopy, 0.98f,
+                     0.26f, 0.80f, 0.98f, 0.78f, 1.0f, 0.40f);
+        float hbPaste = hover_boost(px + 118.0f, py + 244.0f, 96.0f, 22.0f);
+        append_rrect(overlayRRects, W, H, px + 118.0f, py + 244.0f, 96.0f, 22.0f, 4.5f,
+                     0.088f + hbPaste, 0.100f + hbPaste, 0.135f + hbPaste, 0.98f,
+                     0.34f + hbPaste, 0.40f + hbPaste, 0.52f + hbPaste, 0.72f, 1.0f, 0.30f);
     }
 
     _lastVerts = std::move(verts);
@@ -2636,7 +3239,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     rp.colorAttachments[0].texture = drawable.texture;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.118, 0.125, 0.152, 1.0);
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.055, 0.063, 0.082, 1.0);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
@@ -2645,7 +3248,9 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     [cb presentDrawable:drawable];
     [cb commit];
 
-    // Expressive Hero Wide, Condensed Rack & Tabular Monospace Typography Overlay
+    // =========================================================================
+    // 6. TYPOGRAPHY OVERLAY (Hero Wide + Condensed Rack + Tabular Monospace)
+    // =========================================================================
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _metalLayer.sublayers = nil;
@@ -2660,13 +3265,25 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         [self addLabel:s frame:f size:sz color:col role:(bold ? FontRole::TabularMonoBold : FontRole::TabularMono) align:align kern:0.0];
     };
 
-    // Hero Wide KU-SEU wordmark + Condensed TIMBRE SPACE subtitle (zero overlap!)
-    add_hero(@"KU-SEU", CGRectMake(18, 13, 108, 20), 13.5, [NSColor colorWithWhite:0.96 alpha:1.0]);
-    add_cond(@"TIMBRE SPACE", CGRectMake(126, 16.5, 92, 15), 9.5, [NSColor colorWithWhite:0.56 alpha:1.0], NSTextAlignmentLeft, NO);
+    // Top Header Labels
+    add_hero(@"KU-SEU", CGRectMake(18, 13, 102, 20), 13.5, [NSColor colorWithWhite:0.96 alpha:1.0]);
+    const int nPinned = static_cast<int>(_pinnedVoices.size());
+    const int nTotal = std::max(1, static_cast<int>(_timbreEngine.presets().size()));
+    add_cond([NSString stringWithFormat:@"VOICES %d/%d", nPinned, nTotal],
+             CGRectMake(141, 16.5, 90, 14), 9.5,
+             _showVoiceDrawer ? [NSColor colorWithRed:0.42 green:0.90 blue:1.0 alpha:1.0]
+                              : [NSColor colorWithWhite:0.84 alpha:1.0],
+             NSTextAlignmentCenter, YES);
 
-    int totalPages = std::max(1, _timbreEngine.num_pages(5));
-    add_cond([NSString stringWithFormat:@"BANK %d/%d ▾", (_timbrePage % totalPages) + 1, totalPages],
-             CGRectMake(242, 16.5, 90, 14), 9.5, [NSColor colorWithWhite:0.86 alpha:1.0], NSTextAlignmentCenter, YES);
+    add_cond([NSString stringWithFormat:@"MAP (%d)", nTotal],
+             CGRectMake(246.5f, 16.5f, 66.5f, 14.0f), 9.5,
+             _timbreSubMode == 1 ? [NSColor colorWithRed:0.86 green:0.96 blue:1.0 alpha:1.0]
+                                 : [NSColor colorWithWhite:0.60 alpha:1.0],
+             NSTextAlignmentCenter, _timbreSubMode == 1);
+    add_cond(@"STAGE", CGRectMake(313.0f, 16.5f, 66.5f, 14.0f), 9.5,
+             _timbreSubMode == 0 ? [NSColor colorWithRed:0.86 green:0.96 blue:1.0 alpha:1.0]
+                                 : [NSColor colorWithWhite:0.60 alpha:1.0],
+             NSTextAlignmentCenter, _timbreSubMode == 0);
 
     if (W >= 920.0f) {
         add_cond(@"STUDIO", CGRectMake(462.5f, 16.5f, 55.5f, 14.0f), 9.5,
@@ -2685,15 +3302,128 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
              _realtimeMode ? [NSColor colorWithRed:0.26 green:0.92 blue:0.68 alpha:1.0]
                            : [NSColor colorWithWhite:0.62 alpha:1.0], NSTextAlignmentCenter, _realtimeMode);
 
-    // Tabular Mono pitch readout + SHADOW - LED pill label under left fader
-    add_mono([NSString stringWithFormat:@"%+.1fst", (_macros[3] - 0.5f) * 24.0f],
-             CGRectMake(18, sy1 + 8, 68, 14), 9.5, [NSColor colorWithWhite:0.64 alpha:1.0], NSTextAlignmentCenter, NO);
-    add_cond(_shadowSubtract ? @"SHADOW -" : @"LIT ONLY",
-             CGRectMake(32, H * 0.75f + 5.5f, 56, 14), 9.0,
-             _shadowSubtract ? [NSColor colorWithRed:0.96 green:0.54 blue:0.68 alpha:1.0]
-                             : [NSColor colorWithWhite:0.62 alpha:1.0], NSTextAlignmentCenter, _shadowSubtract);
+    if (_timbreSubMode == 1) {
+        // MAP (40) Quadrant Semantic Cluster Titles + Floating Badges + Dock Labels
+        const float mapX0 = _showVoiceDrawer ? 248.0f : 0.0f;
+        const float mapW = W - mapX0;
+        const float mapCX = mapX0 + mapW * 0.50f;
+        const float mapCY = 46.0f + (H - 78.0f) * 0.46f;
+        add_cond([NSString stringWithFormat:@"WARM & BREATHY · %d", clusterCounts[2]],
+                 CGRectMake(mapX0 + 22, 60, 170, 15), 10.0,
+                 [NSColor colorWithRed:0.74 green:0.60 blue:1.0 alpha:0.86], NSTextAlignmentLeft, YES);
+        add_cond([NSString stringWithFormat:@"BRIGHT & AIRY · %d", clusterCounts[0]],
+                 CGRectMake(W - 192, 60, 170, 15), 10.0,
+                 [NSColor colorWithRed:0.36 green:0.90 blue:1.0 alpha:0.86], NSTextAlignmentRight, YES);
+        add_cond([NSString stringWithFormat:@"DEEP & RESONANT · %d", clusterCounts[3]],
+                 CGRectMake(mapX0 + 22, H - 106, 170, 15), 10.0,
+                 [NSColor colorWithRed:0.30 green:0.88 blue:0.68 alpha:0.86], NSTextAlignmentLeft, YES);
+        add_cond([NSString stringWithFormat:@"BELT & POWER · %d", clusterCounts[1]],
+                 CGRectMake(W - 192, H - 106, 170, 15), 10.0,
+                 [NSColor colorWithRed:1.0 green:0.68 blue:0.34 alpha:0.86], NSTextAlignmentRight, YES);
+        (void)mapCY;
 
-    if (_showPalette) {
+        // Floating glass badge text for pinned / hovered stars
+        for (const auto& b : floatingBadges) {
+            add_mono([NSString stringWithUTF8String:b.text.c_str()],
+                     CGRectMake(b.x + 17.0f, b.y + 3.5f, b.w - 20.0f, 13.0f), 8.8,
+                     [NSColor colorWithWhite:0.92 alpha:0.96], NSTextAlignmentLeft, b.isPinned);
+        }
+
+        // Bottom-Center Dock Labels
+        const float dockW = 340.0f;
+        const float dockX = mapCX - dockW * 0.5f;
+        const float dockY = H - 86.0f;
+        add_cond([NSString stringWithFormat:@"%d PINNED", nPinned],
+                 CGRectMake(dockX + 68.0f, dockY + 14.0f, 58.0f, 14.0f), 9.0,
+                 [NSColor colorWithWhite:0.74 alpha:1.0], NSTextAlignmentRight, YES);
+        add_cond([NSString stringWithFormat:@"MORPH %d VOICES →", nPinned],
+                 CGRectMake(dockX + 128.0f, dockY + 14.0f, 138.0f, 14.0f), 9.5,
+                 [NSColor colorWithRed:0.90 green:0.98 blue:1.0 alpha:1.0], NSTextAlignmentCenter, YES);
+        add_cond(@"+ WAV", CGRectMake(dockX + 272.0f, dockY + 14.0f, 60.0f, 14.0f), 9.2,
+                 [NSColor colorWithWhite:0.84 alpha:1.0], NSTextAlignmentCenter, YES);
+    } else {
+        // STAGE Mode Semantic Compass Edge Labels
+        const float compassR = std::min(canvasSX, canvasSY);
+        add_cond(@"BREATHY · AIRY", CGRectMake(stageCX - 64.0f, std::max(54.0f, stageCY - compassR * 1.12f - 16.0f), 128.0f, 13.0f),
+                 8.5, [NSColor colorWithWhite:0.46 alpha:0.88], NSTextAlignmentCenter, YES);
+        add_cond(@"BELT · CHEST", CGRectMake(stageCX - 64.0f, std::min(H - 50.0f, stageCY + compassR * 1.10f + 4.0f), 128.0f, 13.0f),
+                 8.5, [NSColor colorWithWhite:0.46 alpha:0.88], NSTextAlignmentCenter, YES);
+        add_cond(@"DEEP", CGRectMake(std::max(ffX + 22.0f, stageCX - compassR * 1.14f - 44.0f), stageCY - 7.0f, 40.0f, 13.0f),
+                 8.5, [NSColor colorWithWhite:0.46 alpha:0.88], NSTextAlignmentRight, YES);
+        add_cond(@"BRIGHT", CGRectMake(std::min(W - 56.0f, stageCX + compassR * 1.14f + 4.0f), stageCY - 7.0f, 48.0f, 13.0f),
+                 8.5, [NSColor colorWithWhite:0.46 alpha:0.88], NSTextAlignmentLeft, YES);
+
+        // Dual Fader Labels & Tabular Mono Readouts
+        add_cond(@"PITCH", CGRectMake(fpX - 20.0f, sy0 - 20.0f, 40.0f, 13.0f), 8.5,
+                 [NSColor colorWithRed:0.34 green:0.90 blue:0.64 alpha:0.88], NSTextAlignmentCenter, YES);
+        add_mono([NSString stringWithFormat:@"%+.1f", (_macros[3] - 0.5f) * 24.0f],
+                 CGRectMake(fpX - 22.0f, sy1 + 8.0f, 44.0f, 14.0f), 9.0,
+                 [NSColor colorWithWhite:0.70 alpha:1.0], NSTextAlignmentCenter, NO);
+
+        add_cond(@"FORMANT", CGRectMake(ffX - 24.0f, sy0 - 20.0f, 48.0f, 13.0f), 8.5,
+                 [NSColor colorWithRed:0.36 green:0.86 blue:1.0 alpha:0.88], NSTextAlignmentCenter, YES);
+        add_mono([NSString stringWithFormat:@"%+.1f", (_formantShiftNorm - 0.5f) * 24.0f],
+                 CGRectMake(ffX - 22.0f, sy1 + 8.0f, 44.0f, 14.0f), 9.0,
+                 [NSColor colorWithWhite:0.70 alpha:1.0], NSTextAlignmentCenter, NO);
+
+        add_cond(_shadowSubtract ? @"SHADOW -" : @"LIT ONLY",
+                 CGRectMake(shdX + 20.0f, shdY + 5.5f, 60.0f, 14.0f), 9.0,
+                 _shadowSubtract ? [NSColor colorWithRed:0.96 green:0.54 blue:0.68 alpha:1.0]
+                                 : [NSColor colorWithWhite:0.62 alpha:1.0], NSTextAlignmentCenter, _shadowSubtract);
+
+        // Hovered curve floating tag text
+        for (const auto& b : floatingBadges) {
+            add_mono([NSString stringWithUTF8String:b.text.c_str()],
+                     CGRectMake(b.x + 18.0f, b.y + 4.5f, b.w - 22.0f, 13.0f), 8.8,
+                     [NSColor colorWithWhite:0.94 alpha:1.0], NSTextAlignmentLeft, YES);
+        }
+    }
+
+    // Left Voice Library Drawer Typography
+    if (_showVoiceDrawer) {
+        add_cond(@"+ IMPORT WAV", CGRectMake(10.0f, 60.5f, 106.0f, 14.0f), 9.0,
+                 [NSColor colorWithRed:0.86 green:0.96 blue:1.0 alpha:1.0], NSTextAlignmentCenter, YES);
+        add_cond(@"+ PALETTE", CGRectMake(122.0f, 60.5f, 88.0f, 14.0f), 9.0,
+                 [NSColor colorWithWhite:0.86 alpha:1.0], NSTextAlignmentCenter, YES);
+        add_cond(@"‹", CGRectMake(216.0f, 59.0f, 22.0f, 16.0f), 12.0,
+                 [NSColor colorWithWhite:0.76 alpha:1.0], NSTextAlignmentCenter, YES);
+
+        NSArray<NSString*>* chipNames = @[@"ALL", @"BRI", @"BELT", @"BRTH", @"DEEP"];
+        for (int c = 0; c < 5; ++c) {
+            int cid = (c == 0) ? -1 : (c - 1);
+            bool active = (_drawerClusterFilter == cid);
+            add_cond(chipNames[c], CGRectMake(10.0f + c * 46.0f, 92.5f, 42.0f, 13.0f), 8.5,
+                     active ? [NSColor colorWithWhite:0.98 alpha:1.0] : [NSColor colorWithWhite:0.62 alpha:1.0],
+                     NSTextAlignmentCenter, active);
+        }
+
+        const auto& presets = _timbreEngine.presets();
+        const float listTop = 118.0f;
+        const float listBot = H - 38.0f;
+        const float cardH = 44.0f, cardGap = 5.0f;
+        for (size_t row = 0; row < drawerFiltered.size(); ++row) {
+            float cy = listTop + static_cast<float>(row) * (cardH + cardGap) - _drawerScrollY;
+            if (cy < listTop - 2.0f || cy + cardH > listBot) continue;
+            int pidx = drawerFiltered[row];
+            const auto& pr = presets[static_cast<size_t>(pidx)];
+            const bool pinned = [self isPresetPinned:pidx];
+            add_mono([NSString stringWithUTF8String:pr.id.c_str()],
+                     CGRectMake(32.0f, cy + 8.0f, 114.0f, 14.0f), 10.0,
+                     [NSColor colorWithWhite:(pinned ? 0.96 : 0.80) alpha:1.0], NSTextAlignmentLeft, pinned);
+            add_cond([NSString stringWithFormat:@"%c · %.0fHz · %s", pr.gender, pr.f0_hz,
+                      kuseu::diffsinger::TimbrePresetCurve::cluster_short_name(pr.cluster_id)],
+                     CGRectMake(32.0f, cy + 24.0f, 116.0f, 12.0f), 8.2,
+                     [NSColor colorWithWhite:0.54 alpha:1.0], NSTextAlignmentLeft, NO);
+            add_cond(pinned ? @"PINNED" : @"PIN",
+                     CGRectMake(192.0f, cy + 16.0f, 38.0f, 12.0f), 8.0,
+                     pinned ? [NSColor colorWithRed:0.42 green:0.92 blue:1.0 alpha:1.0]
+                            : [NSColor colorWithWhite:0.62 alpha:1.0],
+                     NSTextAlignmentCenter, pinned);
+        }
+    }
+
+    // Voice Palette Typography (with separate COPY and PASTE buttons)
+    if (_showPalette && _timbreSubMode == 0) {
         const float px = W - 248.0f, py = 58.0f;
         add_cond(@"VOICE PALETTE", CGRectMake(px + 14, py + 11, 130, 15), 10.5,
                  [NSColor colorWithWhite:0.94 alpha:1.0], NSTextAlignmentLeft, YES);
@@ -2703,23 +3433,26 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                  [NSColor colorWithWhite:0.58 alpha:1.0], NSTextAlignmentLeft, NO);
         add_cond(@"BRIGHT / FEM", CGRectMake(px + 130, py + 168, 84, 12), 8.5,
                  [NSColor colorWithWhite:0.58 alpha:1.0], NSTextAlignmentRight, NO);
-        add_cond(@"TEXTURE HUE (BREATH ↔ BELT)", CGRectMake(px + 14, py + 204, 200, 12), 8.5,
+        add_cond(@"TEXTURE HUE (BREATH ↔ BELT)", CGRectMake(px + 14, py + 200, 200, 12), 8.5,
                  [NSColor colorWithWhite:0.58 alpha:1.0], NSTextAlignmentLeft, NO);
         std::string code = kuseu::diffsinger::TimbreSpaceEngine::encode_voice_code(_paletteParams);
         add_mono([NSString stringWithUTF8String:code.c_str()],
-                 CGRectMake(px + 22, py + 229, 148, 15), 10.0,
-                 [NSColor colorWithRed:0.220 green:0.741 blue:0.973 alpha:1.0], NSTextAlignmentLeft, YES);
-        add_cond(@"COPY", CGRectMake(px + 170, py + 230, 38, 14), 8.5,
-                 [NSColor colorWithWhite:0.66 alpha:1.0], NSTextAlignmentRight, YES);
+                 CGRectMake(px + 14, py + 220, 200, 15), 9.8,
+                 [NSColor colorWithRed:0.26 green:0.84 blue:0.98 alpha:1.0], NSTextAlignmentCenter, YES);
+        add_cond(@"COPY CODE", CGRectMake(px + 14, py + 249, 96, 13), 8.6,
+                 [NSColor colorWithRed:0.88 green:0.96 blue:1.0 alpha:1.0], NSTextAlignmentCenter, YES);
+        add_cond(@"PASTE CODE", CGRectMake(px + 118, py + 249, 96, 13), 8.6,
+                 [NSColor colorWithWhite:0.82 alpha:1.0], NSTextAlignmentCenter, YES);
     }
 
-    NSString* bottomHint = _timbreEngine.loaded()
-        ? [NSString stringWithFormat:@"CAM++ 40-Preset Space  ·  Lit: %d / Shadow: %d  ·  Gender %d%% · Belt %d%% · Breath %d%%  ·  Click 'BANK' or 'PALETTE'",
-           _lastMorph.lit_count, _lastMorph.shadow_count,
+    NSString* bottomHint = (_timbreSubMode == 1)
+        ? [NSString stringWithFormat:@"CAM++ 40-Voice Cluster Galaxy  ·  %d Voices Pinned  ·  Click any star to pin/unpin across clusters, then click 'MORPH'", nPinned]
+        : [NSString stringWithFormat:@"STAGE (%d/%d Pinned)  ·  Lit: %d / Shadow: %d  ·  Gender %d%% · Belt %d%% · Breath %d%%  ·  Formant %+.1fst",
+           nPinned, nTotal, _lastMorph.lit_count, _lastMorph.shadow_count,
            static_cast<int>(_lastMorph.out_gender * 100.0f),
            static_cast<int>(_lastMorph.out_tension * 100.0f),
-           static_cast<int>(_lastMorph.out_breath * 100.0f)]
-        : @"Drag center cursor to morph Voice Colors (RBF)  ·  Click 'STUDIO' for Piano Roll  ·  Click 'KU-SEU' to Clone 5s Ref";
+           static_cast<int>(_lastMorph.out_breath * 100.0f),
+           (_formantShiftNorm - 0.5f) * 24.0f];
     add_mono(bottomHint, CGRectMake(20, H - 24, W - 40, 14), 9.5, [NSColor colorWithWhite:0.56 alpha:1.0], NSTextAlignmentLeft, NO);
 
     [CATransaction commit];

@@ -28,6 +28,39 @@ struct TimbrePresetCurve {
     float f0_hz = 160.0f;
     std::array<float, 3> color{0.32f, 0.84f, 0.96f};
     std::vector<TimbreNode> nodes;
+    int cluster_id = 0;  // 0=BRIGHT, 1=BELT, 2=BREATHY, 3=DEEP
+    float cx = 0.0f;     // PCA centroid X [-1, 1]
+    float cy = 0.0f;     // PCA centroid Y [-1, 1]
+    float map_x = 0.0f;  // Overview Galaxy Map X [-0.88, 0.88]
+    float map_y = 0.0f;  // Overview Galaxy Map Y [-0.88, 0.88]
+
+    static const char* cluster_short_name(int cid) {
+        switch (cid) {
+            case 0: return "BRIGHT";
+            case 1: return "BELT";
+            case 2: return "BREATHY";
+            case 3: return "DEEP";
+            default: return "ALL";
+        }
+    }
+    static const char* cluster_title(int cid) {
+        switch (cid) {
+            case 0: return "BRIGHT & AIRY";
+            case 1: return "BELT & POWER";
+            case 2: return "WARM & BREATHY";
+            case 3: return "DEEP & RESONANT";
+            default: return "ALL VOICES";
+        }
+    }
+    static std::array<float, 3> cluster_color(int cid) {
+        switch (cid) {
+            case 0: return {0.26f, 0.88f, 0.98f}; // Ice Cyan
+            case 1: return {0.98f, 0.62f, 0.24f}; // Amber Orange
+            case 2: return {0.68f, 0.50f, 0.98f}; // Soft Violet
+            case 3: return {0.24f, 0.84f, 0.62f}; // Emerald Teal
+            default: return {0.50f, 0.78f, 0.96f};
+        }
+    }
 };
 
 struct VoicePaletteParams {
@@ -191,7 +224,34 @@ public:
         }
 
         loaded_ = !presets_.empty();
+        if (loaded_) {
+            compute_clusters_and_map_layout();
+        }
         return loaded_;
+    }
+
+    // Default diverse cross-cluster pinned voices (1 representative per semantic cluster)
+    std::vector<int> default_pinned_indices(int max_count = 4) const {
+        std::vector<int> out;
+        if (presets_.empty()) return out;
+        static constexpr float kQuadX[4] = { 0.44f,  0.44f, -0.44f, -0.44f};
+        static constexpr float kQuadY[4] = {-0.38f,  0.38f, -0.38f,  0.38f};
+        for (int c = 0; c < 4 && static_cast<int>(out.size()) < max_count; ++c) {
+            int best = -1;
+            float bestD = 1e9f;
+            for (size_t i = 0; i < presets_.size(); ++i) {
+                if (presets_[i].cluster_id != c) continue;
+                float d = std::hypot(presets_[i].map_x - kQuadX[c], presets_[i].map_y - kQuadY[c]);
+                if (d < bestD) { bestD = d; best = static_cast<int>(i); }
+            }
+            if (best >= 0) out.push_back(best);
+        }
+        if (out.empty()) {
+            for (size_t i = 0; i < std::min<size_t>(presets_.size(), static_cast<size_t>(max_count)); ++i) {
+                out.push_back(static_cast<int>(i));
+            }
+        }
+        return out;
     }
 
     // Project any 192d embedding into normalized [-0.92, 0.92] 2D PCA canvas coordinates
@@ -227,6 +287,7 @@ public:
         }
         presets_.insert(presets_.begin(), std::move(curve));
         loaded_ = true;
+        compute_clusters_and_map_layout();
     }
 
     // Vocoflex-style Voice Palette: synthesize a brand-new 192d speaker embedding from (gender, weight, hue, sat)
@@ -245,23 +306,30 @@ public:
         return normalize_vec(out);
     }
 
-    // Signed Light/Shadow Morphing:
+    // Signed Light/Shadow Morphing over arbitrary cross-cluster pinned preset indices:
     //   Lit nodes (dist <= light_radius) -> additive RBF blend
     //   Shadowed nodes (dist > light_radius) -> subtractive embedding arithmetic (-shadow_lambda * (e_j - mean))
-    TimbreMorphResult eval_morph(float cursor_nx, float cursor_ny,
-                                 int page_idx = 0, int per_page = 5,
-                                 float light_radius = 0.56f,
-                                 float shadow_lambda = 0.45f) const {
+    TimbreMorphResult eval_morph_pinned(float cursor_nx, float cursor_ny,
+                                        const std::vector<int>& pinned_indices,
+                                        float light_radius = 0.56f,
+                                        float shadow_lambda = 0.45f) const {
         TimbreMorphResult res;
         if (presets_.empty()) {
             res.embedding = mean_;
             return res;
         }
 
-        const int total_pages = num_pages(per_page);
-        const int p = ((page_idx % total_pages) + total_pages) % total_pages;
-        const size_t start = static_cast<size_t>(p * per_page);
-        const size_t end = std::min(presets_.size(), start + static_cast<size_t>(per_page));
+        std::vector<int> active;
+        active.reserve(pinned_indices.size());
+        for (int idx : pinned_indices) {
+            if (idx >= 0 && static_cast<size_t>(idx) < presets_.size() &&
+                std::find(active.begin(), active.end(), idx) == active.end()) {
+                active.push_back(idx);
+            }
+        }
+        if (active.empty()) {
+            active = default_pinned_indices(4);
+        }
 
         std::array<float, kTimbreEmbDim> lit_sum{};
         std::array<float, kTimbreEmbDim> shd_sum{};
@@ -270,13 +338,13 @@ public:
         const float sigma_lit = std::max(0.12f, light_radius * 0.62f);
         const float sigma_shd = 0.55f;
 
-        for (size_t pi = start; pi < end; ++pi) {
-            const auto& preset = presets_[pi];
+        for (int pi : active) {
+            const auto& preset = presets_[static_cast<size_t>(pi)];
             for (size_t ni = 0; ni < preset.nodes.size(); ++ni) {
                 const auto& nd = preset.nodes[ni];
                 float d = std::hypot(nd.x - cursor_nx, nd.y - cursor_ny);
                 TimbreNodeEval ev;
-                ev.preset_idx = static_cast<int>(pi);
+                ev.preset_idx = pi;
                 ev.node_idx = static_cast<int>(ni);
                 ev.x = nd.x;
                 ev.y = nd.y;
@@ -328,6 +396,25 @@ public:
         res.out_tension = std::clamp(0.52f + dot_axis(basis_belt_)    * 1.65f, 0.05f, 0.95f);
         res.out_weight  = std::clamp(0.50f + dot_axis(basis_weight_)  * 1.50f, 0.05f, 0.95f);
         return res;
+    }
+
+    // Legacy page-based wrapper (delegates to eval_morph_pinned)
+    TimbreMorphResult eval_morph(float cursor_nx, float cursor_ny,
+                                 int page_idx = 0, int per_page = 5,
+                                 float light_radius = 0.56f,
+                                 float shadow_lambda = 0.45f) const {
+        if (presets_.empty()) {
+            TimbreMorphResult res;
+            res.embedding = mean_;
+            return res;
+        }
+        const int total_pages = num_pages(per_page);
+        const int p = ((page_idx % total_pages) + total_pages) % total_pages;
+        const size_t start = static_cast<size_t>(p * per_page);
+        const size_t end = std::min(presets_.size(), start + static_cast<size_t>(per_page));
+        std::vector<int> indices;
+        for (size_t pi = start; pi < end; ++pi) indices.push_back(static_cast<int>(pi));
+        return eval_morph_pinned(cursor_nx, cursor_ny, indices, light_radius, shadow_lambda);
     }
 
     // 16-char deterministic shareable Voice Code: "KSV1-XXXXX-XXXXX" (40-bit payload + 8-bit CRC8)
@@ -396,6 +483,98 @@ public:
     }
 
 private:
+    void compute_clusters_and_map_layout() {
+        if (presets_.empty()) return;
+        const size_t N = presets_.size();
+        std::vector<float> s_gender(N, 0.0f);
+        std::vector<float> s_energy(N, 0.0f);
+
+        for (size_t i = 0; i < N; ++i) {
+            auto& pc = presets_[i];
+            std::array<float, kTimbreEmbDim> avg{};
+            float cx = 0.0f, cy = 0.0f;
+            for (const auto& nd : pc.nodes) {
+                cx += nd.x;
+                cy += nd.y;
+                for (int k = 0; k < kTimbreEmbDim; ++k) avg[k] += nd.emb[k];
+            }
+            const float inv = 1.0f / std::max<float>(1.0f, static_cast<float>(pc.nodes.size()));
+            pc.cx = cx * inv;
+            pc.cy = cy * inv;
+            for (int k = 0; k < kTimbreEmbDim; ++k) avg[k] *= inv;
+            avg = normalize_vec(avg);
+
+            auto dot_a = [&](const std::array<float, kTimbreEmbDim>& ax) {
+                float s = 0.0f;
+                for (int k = 0; k < kTimbreEmbDim; ++k) s += (avg[k] - mean_[k]) * ax[k];
+                return s;
+            };
+            // Combine embedding gender projection + measured F0 for reliable Bright/Deep axis
+            float g_f0 = (pc.f0_hz - 160.0f) / 100.0f;
+            s_gender[i] = dot_a(basis_gender_) * 1.6f + g_f0 * 0.45f;
+            // Energy/Power vs Breathy/Airy axis
+            s_energy[i] = (dot_a(basis_belt_) - dot_a(basis_breathy_)) * 1.2f + dot_a(basis_weight_) * 0.6f;
+        }
+
+        auto median_of = [](std::vector<float> v) -> float {
+            if (v.empty()) return 0.0f;
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        const float med_g = median_of(s_gender);
+        const float med_e = median_of(s_energy);
+
+        // Assign 4 balanced semantic clusters:
+        //   0 = BRIGHT & AIRY    (top-right:    g >= med_g, e <  med_e)
+        //   1 = BELT & POWER     (bottom-right: g >= med_g, e >= med_e)
+        //   2 = WARM & BREATHY   (top-left:     g <  med_g, e <  med_e)
+        //   3 = DEEP & RESONANT  (bottom-left:  g <  med_g, e >= med_e)
+        static constexpr float kQuadCX[4] = { 0.45f,  0.45f, -0.45f, -0.45f};
+        static constexpr float kQuadCY[4] = {-0.38f,  0.38f, -0.38f,  0.38f};
+
+        for (size_t i = 0; i < N; ++i) {
+            bool hi_g = (s_gender[i] >= med_g);
+            bool hi_e = (s_energy[i] >= med_e);
+            int cid = hi_g ? (hi_e ? 1 : 0) : (hi_e ? 3 : 2);
+            presets_[i].cluster_id = cid;
+            // Initial organic position inside its semantic quadrant
+            float ang = static_cast<float>(i) * 2.399963f; // Golden angle spread
+            float r = 0.08f + 0.22f * std::clamp(std::hypot(presets_[i].cx, presets_[i].cy), 0.15f, 1.0f);
+            presets_[i].map_x = kQuadCX[cid] + std::clamp(presets_[i].cx * 0.20f + std::cos(ang) * r * 0.45f, -0.30f, 0.30f);
+            presets_[i].map_y = kQuadCY[cid] + std::clamp(presets_[i].cy * 0.18f + std::sin(ang) * r * 0.40f, -0.26f, 0.26f);
+        }
+
+        // Collision-free repulsive relaxation inside each quadrant (guarantees 0 overlapping stars)
+        const float min_d = 0.125f;
+        for (int iter = 0; iter < 28; ++iter) {
+            for (size_t i = 0; i < N; ++i) {
+                for (size_t j = i + 1; j < N; ++j) {
+                    float dx = presets_[j].map_x - presets_[i].map_x;
+                    float dy = presets_[j].map_y - presets_[i].map_y;
+                    float d = std::hypot(dx, dy);
+                    if (d < min_d) {
+                        float ux = (d > 1e-4f) ? (dx / d) : std::cos(static_cast<float>(i + j));
+                        float uy = (d > 1e-4f) ? (dy / d) : std::sin(static_cast<float>(i + j));
+                        float push = (min_d - d) * 0.45f;
+                        presets_[i].map_x -= ux * push;
+                        presets_[i].map_y -= uy * push;
+                        presets_[j].map_x += ux * push;
+                        presets_[j].map_y += uy * push;
+                    }
+                }
+            }
+            for (size_t i = 0; i < N; ++i) {
+                int c = presets_[i].cluster_id;
+                float loX = (kQuadCX[c] > 0.0f) ? 0.12f : -0.84f;
+                float hiX = (kQuadCX[c] > 0.0f) ? 0.84f : -0.12f;
+                float loY = (kQuadCY[c] > 0.0f) ? 0.10f : -0.74f;
+                float hiY = (kQuadCY[c] > 0.0f) ? 0.72f : -0.10f;
+                presets_[i].map_x = std::clamp(presets_[i].map_x, loX, hiX);
+                presets_[i].map_y = std::clamp(presets_[i].map_y, loY, hiY);
+            }
+        }
+    }
+
     static std::array<float, kTimbreEmbDim> normalize_vec(const std::array<float, kTimbreEmbDim>& v) {
         float sq = 0.0f;
         for (float x : v) sq += x * x;
