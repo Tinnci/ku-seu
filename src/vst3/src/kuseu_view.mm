@@ -121,7 +121,15 @@ vertex SdfOut vs_sdf(uint vid [[vertex_id]], const device float* data [[buffer(0
 
 fragment float4 fs_sdf(SdfOut in [[stage_in]]) {
     float d = length(in.uv);
-    float aa = 0.07;
+    if (d >= 1.0) discard_fragment();
+    if (in.inner_r < -0.5) {
+        // Soft optical radial bloom / glow falloff
+        float falloff = pow(clamp(1.0 - d, 0.0, 1.0), 1.85);
+        float a = falloff * in.col.a;
+        if (a < 0.002) discard_fragment();
+        return float4(in.col.rgb, a);
+    }
+    float aa = clamp(fwidth(d) * 1.35, 0.004, 0.14);
     float outer_a = 1.0 - smoothstep(1.0 - aa, 1.0, d);
     float inner_a = (in.inner_r > 0.001) ? smoothstep(in.inner_r - aa, in.inner_r, d) : 1.0;
     float a = outer_a * inner_a * in.col.a;
@@ -322,6 +330,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     uint64_t _lastSeenRev;
     NSTimer* _syncTimer;
     std::vector<Vertex2D> _lastVerts;
+    std::vector<Vertex2D> _lastMidVerts;
     std::vector<SdfVertex> _lastSdfVerts;
     std::vector<RRectVertex> _lastRRectVerts;
     std::vector<RRectVertex> _lastOverlayRRectVerts;
@@ -2254,6 +2263,14 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         [enc setVertexBuffer:rb offset:0 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_lastRRectVerts.size()];
     }
+    if (!_lastMidVerts.empty()) {
+        [enc setRenderPipelineState:_pipeline];
+        id<MTLBuffer> mb = [_device newBufferWithBytes:_lastMidVerts.data()
+                                                length:_lastMidVerts.size() * sizeof(Vertex2D)
+                                               options:MTLResourceStorageModeShared];
+        [enc setVertexBuffer:mb offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_lastMidVerts.size()];
+    }
     if (_sdfPipeline && !_lastSdfVerts.empty()) {
         [enc setRenderPipelineState:_sdfPipeline];
         id<MTLBuffer> sb = [_device newBufferWithBytes:_lastSdfVerts.data()
@@ -2329,7 +2346,8 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
 
     auto push_led = [&](float cx, float cy, float rad, float r, float g, float b, bool active) {
         if (active) {
-            append_sdf_circle(sdfs, W, H, cx, cy, rad * 2.05f, r, g, b, 0.24f, 0.0f);
+            append_sdf_circle(sdfs, W, H, cx, cy, rad * 2.35f, r, g, b, 0.22f, -1.0f);
+            append_sdf_circle(sdfs, W, H, cx, cy, rad * 1.45f, r, g, b, 0.28f, -1.0f);
             append_sdf_circle(sdfs, W, H, cx, cy, rad, r, g, b, 1.0f, 0.0f);
         } else {
             append_sdf_circle(sdfs, W, H, cx, cy, rad * 0.85f, 0.34f, 0.38f, 0.46f, 0.55f, 0.0f);
@@ -2338,6 +2356,13 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
 
     auto hover_boost = [&](float x, float y, float w, float h) -> float {
         return [self isHoverRectX:x y:y w:w h:h] ? 0.07f : 0.0f;
+    };
+
+    auto push_rect = [&](float x, float y, float w, float h, float r, float g, float b, float a) {
+        float x0 = to_ndc_x(x), x1 = to_ndc_x(x + w);
+        float y0 = to_ndc_y(y), y1 = to_ndc_y(y + h);
+        verts.push_back({x0, y0, r, g, b, a}); verts.push_back({x1, y0, r, g, b, a}); verts.push_back({x0, y1, r, g, b, a});
+        verts.push_back({x1, y0, r, g, b, a}); verts.push_back({x1, y1, r, g, b, a}); verts.push_back({x0, y1, r, g, b, a});
     };
 
     auto push_overlay_rect = [&](float x, float y, float w, float h, float r, float g, float b, float a) {
@@ -2382,10 +2407,15 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         add_arc(2, 0.56f, 0.48f, 0.98f, {{0.382f,0.635f},{0.444f,0.678f},{0.508f,0.742f},{0.566f,0.830f}});
     }
 
-    // Subtle circular Light-Zone boundary ring around cursor (shows Lit vs Shadow boundary!)
+    // Luminous circular Light-Zone boundary ring around cursor (shows Lit vs Shadow boundary!)
     const float lightRadPx = 0.58f * std::min(canvasSX, canvasSY);
     if (_shadowSubtract) {
-        push_sdf_circle(mx, my, lightRadPx, 0.52f, 0.68f, 0.92f, 0.10f, 0.985f);
+        // Delicate soft radial wash inside the Light Zone
+        push_sdf_circle(mx, my, lightRadPx, 0.34f, 0.68f, 0.94f, 0.055f, -1.0f);
+        // Subtle outer halo around the ring edge
+        push_sdf_circle(mx, my, lightRadPx + 3.0f, 0.38f, 0.74f, 0.98f, 0.10f, 0.960f);
+        // Crisp glowing cyan-tinted boundary ring
+        push_sdf_circle(mx, my, lightRadPx, 0.48f, 0.78f, 0.98f, 0.26f, 0.988f);
     }
 
     // 1. Draw constellation spine lines connecting nodes within each curve
@@ -2411,26 +2441,37 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         }
     }
 
-    // Draw SDF anti-aliased glowing constellation dots (bright when Lit, dimmed/desaturated in Shadow)
+    // Draw SDF anti-aliased glowing constellation dots (dual-layer SDF bloom when Lit, dimmed/desaturated in Shadow)
     for (size_t i = 0; i < nodes.size(); ++i) {
         const bool isLit = (nodes[i].lit > 0.0f);
         const float act = isLit ? std::clamp(nodes[i].lit * 1.25f, 0.35f, 1.0f) : 0.20f;
         const float rad = isLit ? (6.2f + 2.0f * act) : 5.2f;
-        if (isLit && act > 0.45f) {
-            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 1.85f, nodes[i].r, nodes[i].g, nodes[i].b, 0.16f * act, 0.0f);
+        if (isLit) {
+            // Lush dual-layer SDF halo: 2.4x soft outer glow + 1.45x inner bloom
+            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 2.40f, nodes[i].r, nodes[i].g, nodes[i].b, 0.22f * act, -1.0f);
+            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 1.45f, nodes[i].r, nodes[i].g, nodes[i].b, 0.38f * act, -1.0f);
         }
-        float dim = isLit ? (0.45f + 0.55f * act) : 0.36f;
+        float dim = isLit ? (0.58f + 0.42f * act) : 0.36f;
         push_sdf_circle(nodes[i].x, nodes[i].y, rad,
-                        nodes[i].r * dim, nodes[i].g * dim, nodes[i].b * dim,
-                        isLit ? (0.55f + 0.45f * act) : 0.42f, 0.0f);
-        if (!isLit && nodes[i].lit < -0.06f) {
+                        std::min(1.0f, nodes[i].r * dim + (isLit ? 0.10f * act : 0.0f)),
+                        std::min(1.0f, nodes[i].g * dim + (isLit ? 0.10f * act : 0.0f)),
+                        std::min(1.0f, nodes[i].b * dim + (isLit ? 0.10f * act : 0.0f)),
+                        isLit ? (0.72f + 0.28f * act) : 0.42f, 0.0f);
+        if (isLit) {
+            // Crisp bright core highlight
+            push_sdf_circle(nodes[i].x, nodes[i].y, rad * 0.46f,
+                            std::min(1.0f, nodes[i].r + 0.32f),
+                            std::min(1.0f, nodes[i].g + 0.32f),
+                            std::min(1.0f, nodes[i].b + 0.32f),
+                            0.52f * act, 0.0f);
+        } else if (nodes[i].lit < -0.06f) {
             // Subtle shadow ring outline indicating active subtraction
             push_sdf_circle(nodes[i].x, nodes[i].y, rad + 2.2f, 0.76f, 0.36f, 0.50f, 0.38f, 0.78f);
         }
     }
 
     // 2. Draw Glowing Directional Multi-Color Morph Cursor (Vocoflex signature ring!)
-    push_sdf_circle(mx, my, 36.0f, 0.38f, 0.72f, 0.96f, 0.12f, 0.0f);
+    push_sdf_circle(mx, my, 42.0f, 0.36f, 0.74f, 0.98f, 0.24f, -1.0f);
     constexpr int kRingSegs = 24;
     const float rMid = 20.5f;
     for (int s = 0; s < kRingSegs; ++s) {
@@ -2463,6 +2504,13 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     push_seg(sx, knobY, sx, sy1, 2.2f, 0.34f, 0.86f, 0.52f, 0.95f);
     push_sdf_circle(sx, knobY, 9.0f, 0.14f, 0.16f, 0.20f, 1.0f, 0.0f);
     push_sdf_circle(sx, knobY, 9.5f, 0.88f, 0.92f, 0.96f, 0.92f, 0.76f);
+
+    // 3.5 Matte Translucent Top Header Bar (0..46px) & Bottom Telemetry Bar Divider (H - 32px)
+    push_rect(0.0f, 0.0f, W, 46.0f, 0.075f, 0.082f, 0.104f, 0.88f);
+    push_rect(0.0f, 0.0f, W, 1.0f, 0.20f, 0.23f, 0.30f, 0.45f);
+    push_rect(0.0f, 45.0f, W, 1.0f, 0.22f, 0.26f, 0.35f, 0.58f);
+    push_rect(0.0f, H - 32.0f, W, 32.0f, 0.068f, 0.075f, 0.096f, 0.72f);
+    push_rect(0.0f, H - 32.0f, W, 1.0f, 0.22f, 0.26f, 0.35f, 0.48f);
 
     // 4. Unified Pro-Audio SDF Rounded Header Pills: [BANK 1/8], [STUDIO | TIMBRE], [PALETTE], [QUALITY], [REALTIME] + [SHADOW -]
     {
@@ -2573,6 +2621,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     }
 
     _lastVerts = std::move(verts);
+    _lastMidVerts.clear();
     _lastRRectVerts = std::move(rrects);
     _lastSdfVerts = std::move(sdfs);
     _lastOverlayRRectVerts = std::move(overlayRRects);
@@ -2686,6 +2735,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         [self renderTimbreSpaceW:W H:H];
         return;
     }
+    _lastMidVerts.clear();
     _lastSdfVerts.clear();
     _lastRRectVerts.clear();
     _lastOverlayRRectVerts.clear();
@@ -2703,12 +2753,16 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     const float rowH = gridH / static_cast<float>(nKeys);
 
     std::vector<Vertex2D> verts;
+    std::vector<Vertex2D> midVerts;
     std::vector<Vertex2D> overlayVerts;
     std::vector<RRectVertex> rrects;
+    std::vector<RRectVertex> overlayRRects;
     std::vector<SdfVertex> sdfs;
     verts.reserve(16384);
+    midVerts.reserve(4096);
     overlayVerts.reserve(256);
     rrects.reserve(512);
+    overlayRRects.reserve(64);
     sdfs.reserve(256);
 
     auto to_ndc_x = [&](float x) { return (x / W) * 2.0f - 1.0f; };
@@ -2738,7 +2792,8 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
 
     auto push_led = [&](float cx, float cy, float rad, float r, float g, float b, bool active) {
         if (active) {
-            append_sdf_circle(sdfs, W, H, cx, cy, rad * 2.05f, r, g, b, 0.24f, 0.0f);
+            append_sdf_circle(sdfs, W, H, cx, cy, rad * 2.35f, r, g, b, 0.22f, -1.0f);
+            append_sdf_circle(sdfs, W, H, cx, cy, rad * 1.45f, r, g, b, 0.28f, -1.0f);
             append_sdf_circle(sdfs, W, H, cx, cy, rad, r, g, b, 1.0f, 0.0f);
         } else {
             append_sdf_circle(sdfs, W, H, cx, cy, rad * 0.85f, 0.34f, 0.38f, 0.46f, 0.55f, 0.0f);
@@ -2749,7 +2804,7 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         return [self isHoverRectX:x y:y w:w h:h] ? 0.07f : 0.0f;
     };
 
-    auto push_seg = [&](float x0, float y0, float x1, float y1, float thick, float r, float g, float b, float a) {
+    auto push_seg_to = [&](std::vector<Vertex2D>& dst, float x0, float y0, float x1, float y1, float thick, float r, float g, float b, float a) {
         float dx = x1 - x0, dy = y1 - y0;
         float len = std::hypot(dx, dy);
         if (len < 0.001f) return;
@@ -2759,12 +2814,15 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         float bx = to_ndc_x(x0 - nx), by = to_ndc_y(y0 - ny);
         float cx = to_ndc_x(x1 + nx), cy = to_ndc_y(y1 + ny);
         float dx2 = to_ndc_x(x1 - nx), dy2 = to_ndc_y(y1 - ny);
-        verts.push_back({ax, ay, r, g, b, a});
-        verts.push_back({cx, cy, r, g, b, a});
-        verts.push_back({bx, by, r, g, b, a});
-        verts.push_back({cx, cy, r, g, b, a});
-        verts.push_back({dx2, dy2, r, g, b, a});
-        verts.push_back({bx, by, r, g, b, a});
+        dst.push_back({ax, ay, r, g, b, a});
+        dst.push_back({cx, cy, r, g, b, a});
+        dst.push_back({bx, by, r, g, b, a});
+        dst.push_back({cx, cy, r, g, b, a});
+        dst.push_back({dx2, dy2, r, g, b, a});
+        dst.push_back({bx, by, r, g, b, a});
+    };
+    auto push_seg = [&](float x0, float y0, float x1, float y1, float thick, float r, float g, float b, float a) {
+        push_seg_to(verts, x0, y0, x1, y1, thick, r, g, b, a);
     };
 
     auto push_bevel_rect = [&](float x, float y, float w, float h,
@@ -2981,11 +3039,30 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                   bar ? 0.34f : 0.18f, bar ? 0.46f : 0.22f, bar ? 0.64f : 0.30f, 1.0f);
     }
 
-    // 3. Piano Keybed + Pitch Lanes
+    // 3. Refined Piano Keybed + Pitch Lanes
     for (int m = _minMidi; m <= _maxMidi; ++m) {
         float y = gridTop + static_cast<float>(_maxMidi - m) * rowH;
         bool blk = is_black_key(m);
-        push_rect(0, y, keyW, rowH - 1.0f, blk ? 0.10f : 0.84f, blk ? 0.11f : 0.87f, blk ? 0.14f : 0.92f, 1.0f);
+        if (blk) {
+            // Ivory keybed backdrop behind rounded black key
+            push_rect(0, y, keyW, rowH, 0.78f, 0.81f, 0.86f, 1.0f);
+            push_rect(0, y + rowH - 1.0f, keyW, 1.0f, 0.60f, 0.64f, 0.72f, 0.85f);
+            push_rect(keyW - 1.0f, y, 1.0f, rowH, 0.24f, 0.28f, 0.36f, 0.90f);
+            // Black key with rounded right edge (overlapping slightly left) + subtle dark drop-shadow hairline
+            const float bkW = keyW * 0.76f + 4.0f;
+            push_rrect(-4.0f, y + 1.6f, bkW + 1.4f, std::max(4.0f, rowH - 1.4f), 2.5f,
+                       0.02f, 0.025f, 0.04f, 0.45f,
+                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            push_rrect(-4.0f, y + 0.5f, bkW, std::max(4.0f, rowH - 2.0f), 2.5f,
+                       0.11f, 0.125f, 0.16f, 1.0f,
+                       0.24f, 0.27f, 0.35f, 0.72f, 0.9f, 0.45f);
+        } else {
+            // White key with subtle 1px top highlight and 1px bottom separator
+            push_rect(0, y, keyW, rowH, 0.84f, 0.87f, 0.92f, 1.0f);
+            push_rect(0, y, keyW, 1.0f, 0.94f, 0.96f, 0.99f, 0.70f);
+            push_rect(0, y + rowH - 1.0f, keyW, 1.0f, 0.56f, 0.60f, 0.68f, 0.95f);
+            push_rect(keyW - 1.0f, y, 1.0f, rowH, 0.24f, 0.28f, 0.36f, 0.90f);
+        }
         push_rect(keyW, y, W - keyW, rowH, blk ? 0.082f : 0.102f, blk ? 0.092f : 0.116f, blk ? 0.122f : 0.152f, 1.0f);
         push_rect(keyW, y + rowH - 0.7f, W - keyW, 0.7f, 0.14f, 0.17f, 0.22f, 1.0f);
     }
@@ -3088,43 +3165,49 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
         float cx = std::max(keyW, x);
         float cw = std::max(0.0f, (x + w) - cx);
         if (cw > 1.0f) {
-            // Delivery-coded note body: Sing (Cyan), Rap (Violet), Spoken (Warm Amber-Slate)
-            float nr = sel ? 0.22f : 0.13f, ng = sel ? 0.68f : 0.48f, nb = sel ? 0.94f : 0.74f;
+            // Glassmorphic rounded delivery-coded note body: Sing (Deep Cyan), Rap (Violet), Spoken (Warm Amber)
+            float nr = sel ? 0.14f : 0.09f, ng = sel ? 0.48f : 0.35f, nb = sel ? 0.72f : 0.56f;
+            float br = sel ? 0.48f : 0.28f, bg = sel ? 0.90f : 0.80f, bb = 1.0f;
             if (vn.raw.delivery == kuseu::diffsinger::VocalDelivery::Rap) {
-                nr = sel ? 0.64f : 0.46f; ng = sel ? 0.38f : 0.26f; nb = sel ? 0.96f : 0.78f;
+                nr = sel ? 0.44f : 0.30f; ng = sel ? 0.24f : 0.16f; nb = sel ? 0.76f : 0.58f;
+                br = sel ? 0.82f : 0.68f; bg = sel ? 0.58f : 0.44f; bb = 1.0f;
             } else if (vn.raw.delivery == kuseu::diffsinger::VocalDelivery::Spoken) {
-                nr = sel ? 0.86f : 0.62f; ng = sel ? 0.60f : 0.44f; nb = sel ? 0.28f : 0.22f;
+                nr = sel ? 0.62f : 0.46f; ng = sel ? 0.42f : 0.30f; nb = sel ? 0.18f : 0.14f;
+                br = 1.0f; bg = sel ? 0.82f : 0.68f; bb = sel ? 0.38f : 0.26f;
             }
-            push_rect(cx, y, cw, h, nr, ng, nb, 0.88f);
-            // Top glossy accent
-            push_rect(cx, y, cw, 2.0f, sel ? 0.75f : 0.42f, 0.92f, 1.0f, 1.0f);
+            push_rrect(cx, y, cw, h, 4.0f,
+                       nr, ng, nb, sel ? 0.74f : 0.58f,
+                       br, bg, bb, sel ? 0.96f : 0.86f,
+                       1.0f, 1.0f);
             // Subtle Smart Tool resize edge handles on selected note in Select mode
             if (sel && _tool == ToolMode::Select && cw >= 12.0f) {
-                push_rect(cx, y + 2.0f, 2.0f, std::max(2.0f, h - 6.0f), 0.92f, 0.97f, 1.0f, 0.78f);
-                push_rect(cx + cw - 2.0f, y + 2.0f, 2.0f, std::max(2.0f, h - 6.0f), 0.92f, 0.97f, 1.0f, 0.78f);
+                push_rect_to(midVerts, cx + 1.5f, y + 3.0f, 1.8f, std::max(2.0f, h - 6.0f), 0.92f, 0.97f, 1.0f, 0.72f);
+                push_rect_to(midVerts, cx + cw - 3.3f, y + 3.0f, 1.8f, std::max(2.0f, h - 6.0f), 0.92f, 0.97f, 1.0f, 0.72f);
             }
 
-            // Phoneme color strip along the bottom of the note (proportional to duration_ratio!)
+            // Sleek translucent phoneme color strip along the bottom edge of the note
             if (!vn.phonemes.empty()) {
-                float curX = cx;
+                float curX = cx + 2.0f;
+                const float innerW = std::max(2.0f, cw - 4.0f);
                 for (size_t p = 0; p < vn.phonemes.size(); ++p) {
                     float frac = (vn.phoneme_ratios.size() == vn.phonemes.size())
                                      ? vn.phoneme_ratios[p]
                                      : (1.0f / static_cast<float>(vn.phonemes.size()));
-                    float pw = cw * frac;
+                    float pw = innerW * frac;
                     bool vow = is_vowel_phoneme(vn.phonemes[p]);
-                    push_rect(curX + 0.5f, y + h - 4.5f, std::max(2.0f, pw - 1.5f), 4.0f,
-                              vow ? 0.98f : 0.24f, vow ? 0.72f : 0.86f, vow ? 0.24f : 0.78f, 0.96f);
+                    push_rect_to(midVerts, curX + 0.5f, y + h - 2.6f, std::max(1.5f, pw - 1.0f), 1.8f,
+                                 vow ? 0.98f : 0.28f, vow ? 0.74f : 0.88f, vow ? 0.24f : 0.84f, 0.65f);
                     curX += pw;
                 }
             }
         }
 
-        // Continuous F0 Pitch + Vibrato Curve (glowing gold)
+        // Continuous F0 Pitch + Vibrato Curve (glowing gold shining cleanly over glassmorphic notes!)
         const int segs = std::max(6, static_cast<int>(w / 5.0f));
         float baseY = y + h * 0.5f - vn.pitch_offset * rowH;
         if (prevEndX > keyW && (x - prevEndX) < _pxPerBeat * 1.2f && x > keyW) {
-            push_seg(prevEndX, prevEndY, x, baseY, 2.0f, 1.0f, 0.78f, 0.24f, 0.65f);
+            push_seg_to(midVerts, prevEndX, prevEndY, x, baseY, 4.4f, 1.0f, 0.74f, 0.18f, 0.16f);
+            push_seg_to(midVerts, prevEndX, prevEndY, x, baseY, 1.9f, 1.0f, 0.82f, 0.28f, 0.80f);
         }
         float lx = x, ly = baseY;
         for (int s = 1; s <= segs; ++s) {
@@ -3137,15 +3220,15 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
             float py = baseY - (scoop + vib) * rowH;
             if (px >= keyW && lx >= keyW) {
                 // Dual-layer luminous F0 curve: soft outer golden halo + crisp bright core
-                push_seg(lx, ly, px, py, 5.2f, 1.0f, 0.76f, 0.18f, 0.20f);
-                push_seg(lx, ly, px, py, 2.0f, 1.0f, 0.86f, 0.34f, 0.98f);
+                push_seg_to(midVerts, lx, ly, px, py, 5.2f, 1.0f, 0.76f, 0.18f, 0.22f);
+                push_seg_to(midVerts, lx, ly, px, py, 2.0f, 1.0f, 0.86f, 0.34f, 0.98f);
             }
             lx = px; ly = py;
         }
         prevEndX = lx; prevEndY = ly;
     }
 
-    // 5.5 Dedicated 18px Expanded Phoneme Timing Strip below Selected Note + Live ms Tooltip
+    // 5.5 Framed Rounded 18px Expanded Phoneme Timing Strip below Selected Note + Grip Handles + Sleek ms Tooltip
     NSString* activePhonemeTooltip = nil;
     CGRect tooltipRect = CGRectZero;
     if (_selectedNote >= 0 && static_cast<size_t>(_selectedNote) < _notes.size()) {
@@ -3156,10 +3239,22 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
             const float sy = static_cast<float>(stripR.origin.y);
             const float sw = static_cast<float>(stripR.size.width);
             const float sh = static_cast<float>(stripR.size.height);
-            // Dark anodized frame around the 18px strip
-            push_rect(sx - 1.0f, sy - 1.0f, sw + 2.0f, sh + 2.0f, 0.055f, 0.068f, 0.095f, 0.96f);
-            push_rect(sx - 1.0f, sy - 1.0f, sw + 2.0f, 1.0f, 0.220f, 0.741f, 0.973f, 0.85f);
-            push_rect(sx - 1.0f, sy + sh, sw + 2.0f, 1.0f, 0.220f, 0.741f, 0.973f, 0.55f);
+            // Rounded dark-glass outer capsule with subtle grip pockets on left/right edges
+            const float capX = std::max(keyW + 1.0f, sx - 6.5f);
+            const float capR = std::min(W - 2.0f, sx + sw + 6.5f);
+            const float capW = std::max(sw + 4.0f, capR - capX);
+            append_rrect(overlayRRects, W, H, capX, sy - 1.5f, capW, sh + 3.0f, 4.0f,
+                         0.062f, 0.082f, 0.118f, 0.94f,
+                         0.220f, 0.741f, 0.973f, 0.82f, 1.0f, 0.60f);
+            // Subtle vertical grip lines (||) on left and right capsule edges
+            if (sx - capX >= 5.0f) {
+                push_rect_to(overlayVerts, capX + 2.2f, sy + 2.5f, 1.0f, sh - 5.0f, 0.62f, 0.86f, 0.98f, 0.68f);
+                push_rect_to(overlayVerts, capX + 4.2f, sy + 2.5f, 1.0f, sh - 5.0f, 0.62f, 0.86f, 0.98f, 0.68f);
+            }
+            if (capR - (sx + sw) >= 5.0f) {
+                push_rect_to(overlayVerts, capR - 5.2f, sy + 2.5f, 1.0f, sh - 5.0f, 0.62f, 0.86f, 0.98f, 0.68f);
+                push_rect_to(overlayVerts, capR - 3.2f, sy + 2.5f, 1.0f, sh - 5.0f, 0.62f, 0.86f, 0.98f, 0.68f);
+            }
             float curX = sx;
             float dragSepX = sx + sw * 0.5f;
             for (size_t p = 0; p < sn.phonemes.size(); ++p) {
@@ -3168,23 +3263,24 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                                  : (1.0f / static_cast<float>(sn.phonemes.size()));
                 float pw = sw * frac;
                 bool vow = is_vowel_phoneme(sn.phonemes[p]);
-                // Vowel = gold, Consonant = teal
-                push_rect(curX + 1.0f, sy + 1.0f, std::max(2.0f, pw - 2.0f), sh - 2.0f,
-                          vow ? 0.95f : 0.18f, vow ? 0.70f : 0.76f, vow ? 0.22f : 0.74f, 0.94f);
-                push_rect(curX + 1.0f, sy + 1.0f, std::max(2.0f, pw - 2.0f), 2.0f,
-                          vow ? 1.0f : 0.42f, vow ? 0.86f : 0.94f, vow ? 0.48f : 0.92f, 0.95f);
+                // Rounded inner phoneme pills (radius=2.5px, teal consonant / amber vowel)
+                append_rrect(overlayRRects, W, H,
+                             curX + 1.0f, sy + 1.0f, std::max(3.0f, pw - 2.0f), sh - 2.0f, 2.5f,
+                             vow ? 0.96f : 0.18f, vow ? 0.70f : 0.75f, vow ? 0.22f : 0.76f, 0.95f,
+                             vow ? 1.0f : 0.44f, vow ? 0.88f : 0.94f, vow ? 0.48f : 0.96f, 0.72f,
+                             0.8f, 0.60f);
                 if (p + 1 < sn.phonemes.size()) {
                     float sepX = curX + pw;
                     bool isDrag = (_draggingPhonemeSep == static_cast<int>(p));
                     if (isDrag) dragSepX = sepX;
-                    // Clear vertical drag handle between phonemes
-                    push_rect(sepX - 2.0f, sy, 4.0f, sh, 0.04f, 0.05f, 0.08f, 0.95f);
-                    push_rect(sepX - (isDrag ? 1.5f : 1.0f), sy + 1.0f, isDrag ? 3.0f : 2.0f, sh - 2.0f,
-                              isDrag ? 1.0f : 0.94f, isDrag ? 0.90f : 0.97f, isDrag ? 0.36f : 1.0f, 1.0f);
+                    // Clear vertical drag handle between phoneme pills
+                    push_rect_to(overlayVerts, sepX - 1.5f, sy + 1.0f, 3.0f, sh - 2.0f, 0.04f, 0.05f, 0.08f, 0.88f);
+                    push_rect_to(overlayVerts, sepX - (isDrag ? 1.0f : 0.6f), sy + 2.0f, isDrag ? 2.0f : 1.2f, sh - 4.0f,
+                                 isDrag ? 1.0f : 0.94f, isDrag ? 0.90f : 0.97f, isDrag ? 0.36f : 1.0f, 0.95f);
                 }
                 curX += pw;
             }
-            // Live floating millisecond tooltip while dragging a phoneme boundary
+            // Live floating rounded dark-glass millisecond tooltip while dragging a phoneme boundary
             if (_draggingPhonemeSep >= 0) {
                 const size_t s = static_cast<size_t>(_draggingPhonemeSep);
                 if (s + 1 < sn.phonemes.size() && sn.phoneme_ratios.size() == sn.phonemes.size()) {
@@ -3200,9 +3296,9 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
                     const float tipX = std::clamp(dragSepX - tipW * 0.5f, keyW + 4.0f, W - tipW - 4.0f);
                     const float tipY = std::max(gridTop + 2.0f, noteY - tipH - 6.0f);
                     tooltipRect = CGRectMake(tipX, tipY, tipW, tipH);
-                    push_bevel_rect(tipX, tipY, tipW, tipH,
-                                    0.06f, 0.08f, 0.13f, 0.96f,
-                                    0.98f, 0.78f, 0.28f, 0.95f);
+                    append_rrect(overlayRRects, W, H, tipX, tipY, tipW, tipH, 4.5f,
+                                 0.062f, 0.078f, 0.118f, 0.94f,
+                                 0.961f, 0.740f, 0.280f, 0.88f, 1.0f, 0.40f);
                 }
             }
         }
@@ -3304,9 +3400,11 @@ void append_sdf_circle(std::vector<SdfVertex>& dst, float W, float H,
     // 7. Footer Status Bar
     push_rect(0, H - footerH, W, footerH, 0.05f, 0.06f, 0.085f, 1.0f);
 
-    // 8. Submit Metal Draw Call (unified encoder for flat verts, SDF rounded rects, LEDs & VU overlay)
+    // 8. Submit Metal Draw Call (unified encoder for flat verts, SDF rounded rects, mid F0, LEDs & overlay)
     _lastVerts = std::move(verts);
+    _lastMidVerts = std::move(midVerts);
     _lastRRectVerts = std::move(rrects);
+    _lastOverlayRRectVerts = std::move(overlayRRects);
     _lastSdfVerts = std::move(sdfs);
     _lastOverlayVerts = std::move(overlayVerts);
     [self syncMetalDrawableSize];
