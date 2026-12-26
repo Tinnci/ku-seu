@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build dependencies (Homebrew)
         run: |
@@ -40,7 +40,7 @@ jobs:
 
       - name: Restore Steinberg VST3 SDK cache
         id: vst3sdk-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ref/vst3sdk
           key: vst3sdk-${{ env.VST3_SDK_TAG }}-core-v1
@@ -55,7 +55,7 @@ jobs:
             base pluginterfaces public.sdk cmake
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/Library/Caches/ccache
           key: ccache-macos15-${{ hashFiles('CMakeLists.txt', 'src/**/*.hpp', 'src/**/*.cpp', 'src/**/*.mm') }}
@@ -95,7 +95,7 @@ jobs:
           cp build/bin/Release/kuseu_ui_preview dist/
 
       - name: Upload macOS arm64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ku-seu-macos-arm64-${{ github.sha }}
           path: dist/
@@ -107,10 +107,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
