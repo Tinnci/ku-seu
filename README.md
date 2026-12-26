@@ -7,7 +7,7 @@
 ![ANE](https://img.shields.io/badge/ANE%20M6-7.09%20TFLOPS%20%7C%20131%C3%97%20RT-10B981)
 ![Standard](https://img.shields.io/badge/C%2B%2B20-Objective--C%2B%2B%20%7C%20Metal-3B82F6)
 ![Format](https://img.shields.io/badge/format-VST3%20Instrument-8B5CF6)
-![License](https://img.shields.io/badge/license-MIT-F59E0B)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
 ![ku-seu Metal Vocal Studio UI](docs/screenshot.png)
 
@@ -133,7 +133,7 @@ Ready-to-paste values for GitHub **About** (also stored in [`.github/REPO_ABOUT.
 
 ## License & Acknowledgments
 
-Released under the **MIT License** — see [LICENSE](LICENSE).
+Released under the **MIT + No Capture License (MITNC-1.1)** — see [LICENSE](LICENSE).
 
 Built with inspiration and technical references from:
 - [stakira/OpenUtau](https://github.com/stakira/OpenUtau) — DiffSinger voicebank format, `.ustx` projects, and phonemizer conventions
